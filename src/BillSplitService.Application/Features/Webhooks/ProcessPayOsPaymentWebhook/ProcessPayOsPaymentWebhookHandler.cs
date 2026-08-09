@@ -3,6 +3,7 @@ using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Models;
 using BillSplitService.Domain.Entities;
+using BillSplitService.Domain.Enums;
 
 namespace BillSplitService.Application.Features.Webhooks.ProcessPayOsPaymentWebhook;
 
@@ -20,6 +21,7 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
         string signature,
         CancellationToken cancellationToken = default)
     {
+        // Boundary verification must happen before any state mutation.
         if (!payOsService.VerifyWebhookSignature(rawBody, signature))
         {
             return Result<bool>.Failure(
@@ -29,76 +31,124 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
         }
 
         PayOsWebhookData? webhookData = payOsService.ParseWebhookData(rawBody);
-        if (webhookData is null || string.IsNullOrWhiteSpace(webhookData.Code) || webhookData.Code != "00")
+        if (webhookData is null || !string.Equals(webhookData.Code, "00", StringComparison.Ordinal))
         {
-            // Payment was not successful or unparseable; ACK without processing
+            // PayOS can send non-success notifications/test payloads. They do not represent
+            // collected money, so acknowledge without touching financial state.
             return Result<bool>.Success(true);
         }
 
-        string eventId = $"payos_{webhookData.OrderCode}_{webhookData.Reference}";
-        if (await webhookInboxRepository.ExistsAsync("PayOS", eventId, cancellationToken))
-        {
-            // Already processed idempotently
-            return Result<bool>.Success(true);
-        }
+        string providerReference = !string.IsNullOrWhiteSpace(webhookData.Reference)
+            ? webhookData.Reference
+            : !string.IsNullOrWhiteSpace(webhookData.PaymentLinkId)
+                ? webhookData.PaymentLinkId
+                : webhookData.OrderCode.ToString();
+        string eventId = $"payos_{webhookData.OrderCode}_{providerReference}";
 
-        PaymentOrder? paymentOrder = await paymentOrderRepository.GetByProviderOrderIdAsync(
-            "PayOS",
-            webhookData.OrderCode.ToString(),
-            forUpdate: true,
-            cancellationToken: cancellationToken);
+        return await unitOfWork.ExecuteInTransactionAsync(
+            async token =>
+            {
+                // Inbox idempotency, PaymentOrder transition, split payment, bill status, and
+                // payout outbox are committed together. The transaction callback is DB-only.
+                if (await webhookInboxRepository.ExistsAsync("PayOS", eventId, token))
+                {
+                    return Result<bool>.Success(true);
+                }
 
-        if (paymentOrder is null)
-        {
-            // Payment order was not found (e.g., PayOS test ping with orderCode 123). ACK success to allow PayOS Webhook URL verification.
-            return Result<bool>.Success(true);
-        }
+                PaymentOrder? paymentOrder = await paymentOrderRepository.GetByProviderOrderIdAsync(
+                    "PayOS",
+                    webhookData.OrderCode.ToString(),
+                    forUpdate: true,
+                    cancellationToken: token);
 
-        if (paymentOrder.Amount != webhookData.Amount)
-        {
-            return Result<bool>.Failure(
-                ResultErrorType.Conflict,
-                "AmountMismatch",
-                $"Payment amount {webhookData.Amount} does not match order amount {paymentOrder.Amount}.");
-        }
+                if (paymentOrder is null)
+                {
+                    // PayOS webhook URL verification can use a sample order unknown to Splitly.
+                    return Result<bool>.Success(true);
+                }
 
-        Bill? bill = await billRepository.GetWithSplitsByIdAsync(paymentOrder.BillId, cancellationToken);
-        if (bill is null)
-        {
-            return Result<bool>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
-        }
+                if (paymentOrder.Amount != webhookData.Amount)
+                {
+                    return Result<bool>.Failure(
+                        ResultErrorType.Conflict,
+                        "AmountMismatch",
+                        $"Payment amount {webhookData.Amount} does not match order amount {paymentOrder.Amount}.");
+                }
 
-        BillSplit? split = bill.Splits.SingleOrDefault(item => item.Id == paymentOrder.BillSplitId);
-        if (split is null)
-        {
-            return Result<bool>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
-        }
+                if (!string.Equals(paymentOrder.Currency, webhookData.Currency, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Result<bool>.Failure(
+                        ResultErrorType.Conflict,
+                        "CurrencyMismatch",
+                        $"Payment currency {webhookData.Currency} does not match order currency {paymentOrder.Currency}.");
+                }
 
-        DateTimeOffset now = clock.UtcNow;
+                DateTimeOffset now = clock.UtcNow;
 
-        // ACID Transaction Execution
-        paymentOrder.MarkCollected(now);
-        split.RecordPayment(webhookData.Amount, split.MemberId, note: "PayOS Collection", method: "PayOS", paidAtUtc: now);
-        bill.RefreshPaymentStatus(now);
+                if (paymentOrder.Status == PaymentOrderStatus.Collected)
+                {
+                    // Same provider order may be delivered again with another transport-level
+                    // reference. Record the inbox event, but never create a second Payment/Payout.
+                    await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), token);
+                    return Result<bool>.Success(true);
+                }
 
-        await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), cancellationToken);
+                if (paymentOrder.Status != PaymentOrderStatus.Pending)
+                {
+                    return Result<bool>.Failure(
+                        ResultErrorType.Conflict,
+                        "PaymentOrderNotCollectible",
+                        $"Payment order is {paymentOrder.Status} and cannot be collected.");
+                }
 
-        string outboxPayload = JsonSerializer.Serialize(new
-        {
-            PaymentOrderId = paymentOrder.Id,
-            BeneficiaryMemberId = paymentOrder.BeneficiaryMemberId,
-            Amount = paymentOrder.Amount,
-            BankBin = paymentOrder.BeneficiaryBankBin,
-            BankCode = paymentOrder.BeneficiaryBankCode,
-            AccountNumber = paymentOrder.BeneficiaryAccountNumber,
-            AccountHolderName = paymentOrder.BeneficiaryAccountHolderName
-        });
+                Bill? bill = await billRepository.GetWithSplitsByIdAsync(paymentOrder.BillId, token);
+                if (bill is null)
+                {
+                    return Result<bool>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
+                }
 
-        await outboxMessageRepository.AddAsync(
-            new OutboxMessage("InitiatePayout", outboxPayload, now),
+                BillSplit? split = bill.Splits.SingleOrDefault(item => item.Id == paymentOrder.BillSplitId);
+                if (split is null)
+                {
+                    return Result<bool>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
+                }
+
+                if (split.RemainingAmount < webhookData.Amount)
+                {
+                    return Result<bool>.Failure(
+                        ResultErrorType.Conflict,
+                        "PaymentExceedsOutstandingAmount",
+                        "The verified PayOS payment is greater than the split's remaining amount and requires review.");
+                }
+
+                paymentOrder.MarkCollected(now);
+                split.RecordPayment(
+                    webhookData.Amount,
+                    split.MemberId,
+                    note: $"PayOS collection {providerReference}",
+                    method: "PayOS",
+                    paidAtUtc: now);
+                bill.RefreshPaymentStatus(now);
+
+                await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), token);
+
+                string outboxPayload = JsonSerializer.Serialize(new
+                {
+                    PaymentOrderId = paymentOrder.Id,
+                    BeneficiaryMemberId = paymentOrder.BeneficiaryMemberId,
+                    Amount = paymentOrder.Amount,
+                    BankBin = paymentOrder.BeneficiaryBankBin,
+                    BankCode = paymentOrder.BeneficiaryBankCode,
+                    AccountNumber = paymentOrder.BeneficiaryAccountNumber,
+                    AccountHolderName = paymentOrder.BeneficiaryAccountHolderName
+                });
+
+                await outboxMessageRepository.AddAsync(
+                    new OutboxMessage("InitiatePayout", outboxPayload, now),
+                    token);
+
+                return Result<bool>.Success(true);
+            },
             cancellationToken);
-
-        await unitOfWork.SaveChangesAsync(cancellationToken);
-        return Result<bool>.Success(true);
     }
 }

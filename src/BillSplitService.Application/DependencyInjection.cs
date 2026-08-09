@@ -48,6 +48,7 @@ public static class DependencyInjection
         services.AddSingleton<IClock, SystemClock>();
         services.AddSingleton<ISecureTokenService, SecureTokenService>();
         services.AddSingleton<IPaymentCodeGenerator, PaymentCodeGenerator>();
+        services.AddScoped<PayOsPaymentOrderFactory>();
         services.AddScoped<GoogleLoginHandler>();
         services.AddScoped<DevLoginHandler>();
         services.AddScoped<RefreshSessionHandler>();

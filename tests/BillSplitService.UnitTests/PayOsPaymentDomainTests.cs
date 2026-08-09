@@ -55,7 +55,7 @@ public class PayOsPaymentDomainTests
     public void Payout_IdempotencyKey_AndStatusTransitions()
     {
         Guid orderId = Guid.NewGuid();
-        string key = $"payout:{orderId}";
+        string key = orderId.ToString("D");
 
         var payout = new Payout(
             orderId,
@@ -72,6 +72,7 @@ public class PayOsPaymentDomainTests
 
         Assert.Equal(PayoutStatus.Pending, payout.Status);
         Assert.Equal(key, payout.IdempotencyKey);
+        Assert.True(Guid.TryParseExact(payout.IdempotencyKey, "D", out _));
         Assert.Equal(100000m, payout.NetAmount);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -83,4 +84,29 @@ public class PayOsPaymentDomainTests
         Assert.Equal(PayoutStatus.Settled, payout.Status);
         Assert.Equal(now, payout.SettledAtUtc);
     }
+    [Fact]
+    public void PaymentOrder_MarkCollected_AfterCancel_Throws()
+    {
+        var order = new PaymentOrder(
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            Guid.NewGuid(),
+            100000m,
+            "VND",
+            "PayOS",
+            "123456790",
+            "https://payos.vn/checkout",
+            "qr_payload",
+            "https://example.test/qr.png",
+            "970436",
+            "VCB",
+            "0123456789",
+            "NGUYEN VAN A");
+
+        order.Cancel();
+
+        Assert.Throws<InvalidOperationException>(() => order.MarkCollected(DateTimeOffset.UtcNow));
+        Assert.Equal(PaymentOrderStatus.Cancelled, order.Status);
+    }
+
 }

@@ -2,11 +2,13 @@ using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Models;
 using BillSplitService.Domain.Entities;
+using BillSplitService.Domain.Enums;
 
 namespace BillSplitService.Application.Features.Bills.UpdateBill;
 
 public sealed class UpdateBillHandler(
     IBillRepository billRepository,
+    IExpenseGroupRepository groupRepository,
     IBillSplitCalculator splitCalculator,
     IRepository<AuditLog> auditRepository,
     IUnitOfWork unitOfWork,
@@ -18,6 +20,7 @@ public sealed class UpdateBillHandler(
         string title,
         decimal totalAmount,
         string currency,
+        Guid? groupId,
         DateOnly? billDate,
         DateOnly? dueDate,
         string? description,
@@ -34,9 +37,21 @@ public sealed class UpdateBillHandler(
             return Result<bool>.Failure(ResultErrorType.Forbidden, "BillOwnerRequired", "Only the bill owner can update it.");
         }
 
+        if (groupId.HasValue && groupId != bill.ExpenseGroupId)
+        {
+            ExpenseGroup? group = await groupRepository.GetDetailsAsync(groupId.Value, cancellationToken);
+            if (group is null || group.OwnerMemberId != actorMemberId || group.Status != ExpenseGroupStatus.Active)
+            {
+                return Result<bool>.Failure(
+                    ResultErrorType.Forbidden,
+                    "GroupUnavailable",
+                    "The group cannot be used for this bill.");
+            }
+        }
+
         try
         {
-            bill.UpdateDraft(title, totalAmount, currency, billDate, dueDate, description);
+            bill.UpdateDraft(title, totalAmount, currency, groupId, billDate, dueDate, description);
             if (bill.SplitMethod == Domain.Enums.BillSplitMethod.Equal && bill.Splits.Count > 0)
             {
                 var allocations = splitCalculator

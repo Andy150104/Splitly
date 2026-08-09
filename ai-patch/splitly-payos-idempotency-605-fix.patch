@@ -1,0 +1,64 @@
+--- a/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
++++ b/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
+@@ -93,7 +93,7 @@
+         string accountNumber = root.GetProperty("AccountNumber").GetString() ?? string.Empty;
+         string accountHolderName = root.GetProperty("AccountHolderName").GetString() ?? string.Empty;
+ 
+-        string initialIdempotencyKey = $"payout:{paymentOrderId}";
++        string initialIdempotencyKey = paymentOrderId.ToString("D");
+         DateTimeOffset now = clock.UtcNow;
+ 
+         Payout? payout = await payoutRepository.GetByPaymentOrderIdAsync(
+--- a/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs
++++ b/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs
+@@ -46,7 +46,7 @@
+         // A deliberate admin retry is a new provider request. Transient/unknown transport
+         // retries inside the worker keep the same key, but a terminal reviewed attempt must
+         // receive a new idempotency key or PayOS can replay the previous failed request.
+-        payout.PrepareRetry($"payout:{payout.PaymentOrderId}:retry:{now.ToUnixTimeMilliseconds()}");
++        payout.PrepareRetry(Guid.NewGuid().ToString("D"));
+ 
+         string outboxPayload = JsonSerializer.Serialize(new
+         {
+--- a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
++++ b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+@@ -201,7 +201,19 @@
+     {
+         EnsurePayoutCredentials();
+ 
+-        string referenceId = request.IdempotencyKey.Replace(':', '_');
++        if (!Guid.TryParseExact(request.IdempotencyKey, "D", out _))
++        {
++            _logger.LogError(
++                "Invalid PayOS payout idempotency key format. Expected canonical UUID but received {IdempotencyKey}",
++                request.IdempotencyKey);
++            return new PayOsCreatePayoutResponse(
++                string.Empty,
++                "FAILED",
++                "InvalidIdempotencyKey",
++                "PayOS payout idempotency key must be a canonical UUID.");
++        }
++
++        string referenceId = $"payout_{request.IdempotencyKey.Replace('-', '_')}";
+         var payload = new
+         {
+             referenceId,
+--- a/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs
++++ b/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs
+@@ -55,7 +55,7 @@
+     public void Payout_IdempotencyKey_AndStatusTransitions()
+     {
+         Guid orderId = Guid.NewGuid();
+-        string key = $"payout:{orderId}";
++        string key = orderId.ToString("D");
+ 
+         var payout = new Payout(
+             orderId,
+@@ -72,6 +72,7 @@
+ 
+         Assert.Equal(PayoutStatus.Pending, payout.Status);
+         Assert.Equal(key, payout.IdempotencyKey);
++        Assert.True(Guid.TryParseExact(payout.IdempotencyKey, "D", out _));
+         Assert.Equal(100000m, payout.NetAmount);
+ 
+         DateTimeOffset now = DateTimeOffset.UtcNow;

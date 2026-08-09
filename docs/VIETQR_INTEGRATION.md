@@ -1,3 +1,5 @@
+> **Legacy/manual direct-transfer flow.** This document describes VietQR that pays the bill owner directly. It does **not** provide automatic bill-status updates by itself. For the current auto-status architecture, use `Splitly_Collection_Auto_Payout_Implementation_Guide.md` and `AUTO_PAYMENT_STATUS_FIX.md`.
+
 # VietQR integration flow
 
 ## Goal

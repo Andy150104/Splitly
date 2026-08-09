@@ -1,9 +1,8 @@
 using BillSplitService.Application.Abstractions.Persistence;
-using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Models;
+using BillSplitService.Application.Services;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
-using Microsoft.Extensions.Configuration;
 
 namespace BillSplitService.Application.Features.PaymentOrders.CreatePaymentOrder;
 
@@ -11,19 +10,21 @@ public sealed class CreatePaymentOrderHandler(
     IBillRepository billRepository,
     IPayoutAccountRepository payoutAccountRepository,
     IPaymentOrderRepository paymentOrderRepository,
-    IPayOsService payOsService,
-    IUnitOfWork unitOfWork,
-    IConfiguration configuration)
+    PayOsPaymentOrderFactory paymentOrderFactory,
+    IUnitOfWork unitOfWork)
 {
     public async Task<Result<Response>> HandleAsync(
         Guid actorMemberId,
         Guid billSplitId,
         CancellationToken cancellationToken = default)
     {
-        Bill? bill = await billRepository.GetWithSplitsByIdAsync(
-            await GetBillIdBySplitIdAsync(billSplitId, cancellationToken),
-            cancellationToken);
+        Bill? billReference = await billRepository.GetBySplitIdAsync(billSplitId, cancellationToken);
+        if (billReference is null)
+        {
+            return Result<Response>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
+        }
 
+        Bill? bill = await billRepository.GetWithSplitsByIdAsync(billReference.Id, cancellationToken);
         if (bill is null)
         {
             return Result<Response>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
@@ -35,77 +36,75 @@ public sealed class CreatePaymentOrderHandler(
             return Result<Response>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
         }
 
+        if (actorMemberId != bill.CreatedByMemberId && actorMemberId != split.MemberId)
+        {
+            return Result<Response>.Failure(
+                ResultErrorType.Forbidden,
+                "PaymentOrderAccessDenied",
+                "Only the bill owner or the assigned member can create this payment order.");
+        }
+
+        if (bill.Status is BillStatus.Draft or BillStatus.Cancelled)
+        {
+            return Result<Response>.Failure(
+                ResultErrorType.Conflict,
+                "BillNotCollectible",
+                "Payment orders can only be created for an active published bill.");
+        }
+
         if (split.Status == BillSplitStatus.Paid || split.RemainingAmount <= 0)
         {
             return Result<Response>.Failure(ResultErrorType.Conflict, "SplitAlreadyPaid", "This bill split is already fully paid.");
         }
 
-        // Beneficiary is the Bill Owner
-        Guid ownerMemberId = bill.CreatedByMemberId;
-        BeneficiaryPayoutAccount? ownerPayoutAccount =
-            await payoutAccountRepository.GetDefaultAsync(ownerMemberId, cancellationToken);
+        PaymentOrder? existingOrder = await paymentOrderRepository.GetByBillSplitIdAsync(billSplitId, cancellationToken);
+        if (existingOrder is { Status: PaymentOrderStatus.Pending } &&
+            !string.IsNullOrWhiteSpace(existingOrder.PaymentUrl) &&
+            !string.IsNullOrWhiteSpace(existingOrder.QrImageUrl))
+        {
+            return Result<Response>.Success(ToResponse(existingOrder));
+        }
 
-        if (ownerPayoutAccount is null)
+        if (existingOrder is { Status: PaymentOrderStatus.Pending })
+        {
+            // Never keep two locally-active orders for the same split. This does not replace
+            // provider-side cancellation, but it prevents an unusable legacy order from being
+            // treated as collectible by Splitly after a replacement is issued.
+            existingOrder.Cancel();
+        }
+
+        BeneficiaryPayoutAccount? payoutAccount = null;
+        if (bill.ReceivingPaymentAccountId is Guid payoutAccountId)
+        {
+            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(
+                bill.CreatedByMemberId,
+                payoutAccountId,
+                cancellationToken: cancellationToken);
+        }
+
+        // Compatibility/recovery for bills published by the legacy direct-VietQR flow, where
+        // ReceivingPaymentAccountId could point at a different account aggregate.
+        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(bill.CreatedByMemberId, cancellationToken);
+
+        if (payoutAccount is null || !payoutAccount.IsActive)
         {
             return Result<Response>.Failure(
                 ResultErrorType.Conflict,
                 "PayoutAccountRequired",
-                "The bill owner does not have a default beneficiary payout account configured.");
+                "The bill owner does not have the active beneficiary payout account used by this bill.");
         }
-
-        // Reuse active pending order if valid
-        PaymentOrder? existingOrder = await paymentOrderRepository.GetByBillSplitIdAsync(billSplitId, cancellationToken);
-        if (existingOrder is not null && existingOrder.Status == PaymentOrderStatus.Pending && !string.IsNullOrWhiteSpace(existingOrder.PaymentUrl))
-        {
-            return Result<Response>.Success(new Response(
-                existingOrder.Id,
-                existingOrder.ProviderOrderId,
-                existingOrder.Amount,
-                existingOrder.PaymentUrl ?? string.Empty,
-                existingOrder.QrImageUrl ?? string.Empty));
-        }
-
-        long orderCode = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        string returnUrl = configuration["PayOS:ReturnUrl"] ?? "http://localhost:3000/bills";
-        string cancelUrl = configuration["PayOS:CancelUrl"] ?? "http://localhost:3000/bills";
-        string description = split.PaymentCode ?? $"SL{orderCode % 100000000:D8}";
 
         try
         {
-            PayOsCreatePaymentResponse payOsResponse = await payOsService.CreatePaymentLinkAsync(
-                new PayOsCreatePaymentRequest(
-                    orderCode,
-                    split.RemainingAmount,
-                    description,
-                    returnUrl,
-                    cancelUrl),
+            PaymentOrder paymentOrder = await paymentOrderFactory.CreateAsync(
+                bill,
+                split,
+                payoutAccount,
                 cancellationToken);
-
-            var paymentOrder = new PaymentOrder(
-                bill.Id,
-                split.Id,
-                ownerMemberId,
-                split.RemainingAmount,
-                bill.Currency,
-                "PayOS",
-                orderCode.ToString(),
-                payOsResponse.PaymentUrl,
-                payOsResponse.QrCode,
-                payOsResponse.QrCode,
-                ownerPayoutAccount.BankBin,
-                ownerPayoutAccount.BankCode,
-                ownerPayoutAccount.AccountNumber,
-                ownerPayoutAccount.AccountHolderName);
 
             await paymentOrderRepository.AddAsync(paymentOrder, cancellationToken);
             await unitOfWork.SaveChangesAsync(cancellationToken);
-
-            return Result<Response>.Success(new Response(
-                paymentOrder.Id,
-                paymentOrder.ProviderOrderId,
-                paymentOrder.Amount,
-                payOsResponse.PaymentUrl,
-                payOsResponse.QrCode));
+            return Result<Response>.Success(ToResponse(paymentOrder));
         }
         catch (InvalidOperationException exception)
         {
@@ -116,11 +115,13 @@ public sealed class CreatePaymentOrderHandler(
         }
     }
 
-    private async Task<Guid> GetBillIdBySplitIdAsync(Guid billSplitId, CancellationToken cancellationToken)
-    {
-        var bill = await billRepository.GetBySplitIdAsync(billSplitId, cancellationToken);
-        return bill?.Id ?? Guid.Empty;
-    }
+    private static Response ToResponse(PaymentOrder paymentOrder) =>
+        new(
+            paymentOrder.Id,
+            paymentOrder.ProviderOrderId,
+            paymentOrder.Amount,
+            paymentOrder.PaymentUrl ?? string.Empty,
+            paymentOrder.QrImageUrl ?? string.Empty);
 
     public sealed record Response(
         Guid PaymentOrderId,

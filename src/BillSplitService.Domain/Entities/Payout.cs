@@ -111,6 +111,22 @@ public sealed class Payout : AuditableEntity, IAggregateRoot
         AccountNumber = accountNumber.Trim();
         AccountHolderName = accountHolderName.Trim();
         Status = PayoutStatus.Pending;
+        ProviderPayoutId = null;
+        FailureCode = null;
+        FailureMessage = null;
+    }
+
+    public void PrepareRetry(string idempotencyKey)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+        if (Status is not PayoutStatus.RequiresReview and not PayoutStatus.Failed and not PayoutStatus.RetryPending and not PayoutStatus.Pending)
+        {
+            throw new InvalidOperationException($"A payout in status {Status} cannot be prepared for retry.");
+        }
+
+        IdempotencyKey = idempotencyKey.Trim();
+        ProviderPayoutId = null;
+        Status = PayoutStatus.Pending;
         FailureCode = null;
         FailureMessage = null;
     }

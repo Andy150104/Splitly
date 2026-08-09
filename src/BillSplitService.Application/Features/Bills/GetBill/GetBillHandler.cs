@@ -1,5 +1,4 @@
 using BillSplitService.Application.Abstractions.Persistence;
-using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Models;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
@@ -8,8 +7,7 @@ namespace BillSplitService.Application.Features.Bills.GetBill;
 
 public sealed class GetBillHandler(
     IBillRepository billRepository,
-    IPaymentOrderRepository paymentOrderRepository,
-    IVietQrService vietQrService)
+    IPaymentOrderRepository paymentOrderRepository)
 {
     public async Task<Result<Response>> HandleAsync(Guid actorMemberId, Guid billId, CancellationToken cancellationToken = default)
     {
@@ -30,26 +28,19 @@ public sealed class GetBillHandler(
             string? paymentQrImageUrl = null;
             string? paymentUrl = null;
 
-            // Conditional QR visibility rule: ONLY show QR and payment link if member has NOT completed payment (RemainingAmount > 0)
             if (bill.Status is not BillStatus.Draft and not BillStatus.Cancelled && split.RemainingAmount > 0)
             {
-                transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
+                transferContent = split.PaymentCode;
 
-                // Check for PayOS PaymentOrder
+                // IMPORTANT: do not fall back to a direct-to-owner VietQR here. The automatic
+                // payment state machine is driven only by a verified PayOS webhook tied to a
+                // PaymentOrder. If provisioning is missing, expose no QR rather than silently
+                // sending money outside the tracked collection flow.
                 PaymentOrder? paymentOrder = await paymentOrderRepository.GetByBillSplitIdAsync(split.Id, cancellationToken);
-                if (paymentOrder is not null && !string.IsNullOrWhiteSpace(paymentOrder.QrImageUrl))
+                if (paymentOrder is { Status: PaymentOrderStatus.Pending })
                 {
                     paymentQrImageUrl = paymentOrder.QrImageUrl;
                     paymentUrl = paymentOrder.PaymentUrl;
-                }
-                else if (bill.HasVietQrPaymentDestination && string.Equals(bill.Currency, "VND", StringComparison.OrdinalIgnoreCase))
-                {
-                    paymentQrImageUrl = vietQrService.BuildPaymentQrImageUrl(
-                        bill.PaymentBankBin!,
-                        bill.PaymentAccountNumber!,
-                        bill.PaymentAccountName!,
-                        split.RemainingAmount,
-                        transferContent);
                 }
             }
 
@@ -77,7 +68,10 @@ public sealed class GetBillHandler(
         int paidMembers = bill.Splits.Count(split => split.RemainingAmount == 0);
         int overdueMembers = bill.Splits.Count(split => split.Status.ToString() == "Overdue");
         decimal completionPercentage = bill.TotalAmount == 0 ? 0 : decimal.Round(bill.PaidAmount / bill.TotalAmount * 100, 2);
-        PaymentDestinationItem? paymentDestination = bill.HasVietQrPaymentDestination
+        // The destination snapshot is for the owner's payout/reconciliation context. Do not
+        // expose it to a payer as an alternate direct-transfer path, otherwise B can bypass
+        // the tracked PayOS PaymentOrder and Splitly will never receive the collection webhook.
+        PaymentDestinationItem? paymentDestination = isOwner && bill.HasVietQrPaymentDestination
             ? new PaymentDestinationItem(
                 bill.PaymentBankBin!,
                 bill.PaymentBankName!,

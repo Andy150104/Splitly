@@ -1,5 +1,8 @@
 # Splitly — Implementation Guide & SRS: Collection → Automatic Payout (PayOS Flow)
 
+> **Auto-status invariant:** the QR/link shown to a payer must belong to a persisted PayOS `PaymentOrder`. Do not fall back to a generic VietQR that transfers directly to the beneficiary account; that transfer bypasses the PayOS webhook and cannot drive `RecordPayment`/`RefreshPaymentStatus`.
+
+
 ## 1. Luồng Nghiệp Vụ Tạo Hóa Đơn & Thanh Toán (UI 4 Bước)
 
 Tài liệu này mô tả chi tiết luồng nghiệp vụ tạo hóa đơn và thanh toán PayOS theo đúng quy trình 4 bước của giao diện người dùng Splitly.
@@ -59,7 +62,7 @@ Tài liệu này mô tả chi tiết luồng nghiệp vụ tạo hóa đơn và 
 Khi thành viên truy cập xem chi tiết hóa đơn:
 
 - **Trạng Thái CHƯA Thanh Toán (`Status != Paid` & `RemainingAmount > 0`)**:
-  - `PaymentQrImageUrl`: Trả về đường dẫn ảnh mã QR PayOS hoặc QR VietQR với đúng số tiền còn nợ (`RemainingAmount`).
+  - `PaymentQrImageUrl`: Trả về ảnh QR được dựng từ **chính PayOS PaymentOrder** (đúng tài khoản collection/amount/description của order). Không fallback sang QR chuyển trực tiếp về tài khoản A trong flow auto-status.
   - `PaymentUrl`: Trả về link chuyển hướng cổng thanh toán PayOS.
   - `TransferContent`: Mã nội dung chuyển khoản (`PaymentCode`).
 

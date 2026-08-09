@@ -84,6 +84,7 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
         string title,
         decimal totalAmount,
         string currency,
+        Guid? expenseGroupId,
         DateOnly? billDate,
         DateOnly? dueDate,
         string? description)
@@ -110,6 +111,7 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
         Title = title.Trim();
         TotalAmount = decimal.Round(totalAmount, 2, MidpointRounding.AwayFromZero);
         Currency = normalizedCurrency;
+        ExpenseGroupId = expenseGroupId;
         BillDate = billDate;
         DueDate = dueDate;
         Description = description?.Trim();

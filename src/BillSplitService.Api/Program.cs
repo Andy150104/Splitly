@@ -7,10 +7,13 @@ using System.Text.Json.Serialization;
 using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Api.Services;
 using BillSplitService.Api.Authorization;
+using BillSplitService.Api.Configuration;
 using BillSplitService.Domain.Enums;
 using BillSplitService.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
+
+DotEnvLoader.Load();
 
 var builder = WebApplication.CreateBuilder(args);
 

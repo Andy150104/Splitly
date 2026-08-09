@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Mail;
-using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
 using BillSplitService.Infrastructure.Persistence;
@@ -16,7 +15,6 @@ namespace BillSplitService.Infrastructure.Email;
 internal sealed class EmailJobWorker(
     IServiceScopeFactory scopeFactory,
     IConfiguration configuration,
-    IVietQrService vietQrService,
     ILogger<EmailJobWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -99,37 +97,36 @@ internal sealed class EmailJobWorker(
             }
 
             Bill bill = split.Bill;
-            if (!bill.HasVietQrPaymentDestination)
-            {
-                throw new InvalidOperationException("The bill does not have a VietQR payment destination.");
-            }
-
-            decimal amount = job.Type == EmailJobType.PaymentReminder
-                ? split.RemainingAmount
-                : split.Amount;
-            if (amount <= 0)
+            if (split.RemainingAmount <= 0)
             {
                 throw new InvalidOperationException("The bill split no longer has an amount to collect.");
             }
 
-            string transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
-            string qrImageUrl = vietQrService.BuildPaymentQrImageUrl(
-                bill.PaymentBankBin!,
-                bill.PaymentAccountNumber!,
-                bill.PaymentAccountName!,
-                amount,
-                transferContent);
+            PaymentOrder? paymentOrder = await dbContext.PaymentOrders
+                .AsNoTracking()
+                .Where(order => order.BillSplitId == split.Id && order.Status == PaymentOrderStatus.Pending)
+                .OrderByDescending(order => order.CreatedAtUtc)
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (paymentOrder is null ||
+                string.IsNullOrWhiteSpace(paymentOrder.QrImageUrl) ||
+                string.IsNullOrWhiteSpace(paymentOrder.PaymentUrl))
+            {
+                throw new InvalidOperationException(
+                    "The PayOS payment order is missing. Refusing to send a direct-to-owner QR because it cannot update Splitly automatically.");
+            }
+
+            decimal amount = paymentOrder.Amount;
+            string transferContent = split.PaymentCode ?? string.Empty;
             string subject = job.Type == EmailJobType.PaymentReminder
                 ? $"Payment reminder: {bill.Title}"
                 : $"Payment request: {bill.Title}";
 
             string safeBillTitle = WebUtility.HtmlEncode(bill.Title) ?? string.Empty;
             string safeMemberName = WebUtility.HtmlEncode(split.Member.FullName) ?? string.Empty;
-            string safeBankName = WebUtility.HtmlEncode(bill.PaymentBankName) ?? string.Empty;
-            string safeAccountName = WebUtility.HtmlEncode(bill.PaymentAccountName) ?? string.Empty;
-            string safeAccountNumber = WebUtility.HtmlEncode(bill.PaymentAccountNumber) ?? string.Empty;
             string safeTransferContent = WebUtility.HtmlEncode(transferContent) ?? string.Empty;
-            string safeQrUrl = WebUtility.HtmlEncode(qrImageUrl) ?? string.Empty;
+            string safeQrUrl = WebUtility.HtmlEncode(paymentOrder.QrImageUrl) ?? string.Empty;
+            string safePaymentUrl = WebUtility.HtmlEncode(paymentOrder.PaymentUrl) ?? string.Empty;
             string billUrl = $"{baseUrl}/bills/{bill.Id}";
             string amountText = amount.ToString("N0", CultureInfo.GetCultureInfo("vi-VN"));
 
@@ -140,18 +137,15 @@ internal sealed class EmailJobWorker(
                   <div style="max-width:620px;margin:0 auto;padding:24px">
                     <h2 style="margin-bottom:8px">{safeBillTitle}</h2>
                     <p>Hi {safeMemberName}, you need to pay <strong>{amountText} VND</strong>.</p>
-                    <p>Scan this VietQR with your banking app:</p>
+                    <p>Scan this PayOS/VietQR payment code with your banking app:</p>
                     <p style="text-align:center;margin:24px 0">
-                      <img src="{safeQrUrl}" alt="VietQR payment code" width="360" style="max-width:100%;height:auto" />
+                      <img src="{safeQrUrl}" alt="PayOS VietQR payment code" width="360" style="max-width:100%;height:auto" />
                     </p>
-                    <table style="border-collapse:collapse;width:100%;margin:16px 0">
-                      <tr><td style="padding:6px 0"><strong>Bank</strong></td><td>{safeBankName}</td></tr>
-                      <tr><td style="padding:6px 0"><strong>Account</strong></td><td>{safeAccountNumber}</td></tr>
-                      <tr><td style="padding:6px 0"><strong>Account name</strong></td><td>{safeAccountName}</td></tr>
-                      <tr><td style="padding:6px 0"><strong>Amount</strong></td><td>{amountText} VND</td></tr>
-                      <tr><td style="padding:6px 0"><strong>Transfer content</strong></td><td>{safeTransferContent}</td></tr>
-                    </table>
-                    <p>Please keep the transfer content unchanged so Splitly can match this payment when automatic reconciliation is enabled.</p>
+                    <p><strong>Transfer content:</strong> {safeTransferContent}</p>
+                    <p style="margin:24px 0">
+                      <a href="{safePaymentUrl}" style="display:inline-block;padding:12px 18px;background:#111827;color:white;text-decoration:none;border-radius:8px">Open PayOS checkout</a>
+                    </p>
+                    <p>Use this QR or checkout link so PayOS can notify Splitly after payment and your bill status can update automatically.</p>
                     <p><a href="{WebUtility.HtmlEncode(billUrl)}">Open bill details</a></p>
                   </div>
                 </body>

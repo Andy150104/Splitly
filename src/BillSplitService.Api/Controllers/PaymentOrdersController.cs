@@ -26,6 +26,6 @@ public sealed class PaymentOrdersController(
         Guid id,
         CancellationToken cancellationToken) =>
         HandleResultAsync(
-            token => getHandler.HandleAsync(id, token),
+            token => getHandler.HandleAsync(User.GetRequiredMemberId(), id, token),
             cancellationToken);
 }

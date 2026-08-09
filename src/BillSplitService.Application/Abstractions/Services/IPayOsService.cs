@@ -13,6 +13,10 @@ public interface IPayOsService
     Task<PayOsCreatePayoutResponse> CreatePayoutAsync(
         PayOsCreatePayoutRequest request,
         CancellationToken cancellationToken = default);
+
+    Task<PayOsPayoutStatusResponse> GetPayoutAsync(
+        string payoutId,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed record PayOsCreatePaymentRequest(
@@ -26,15 +30,22 @@ public sealed record PayOsCreatePaymentResponse(
     long OrderCode,
     string PaymentUrl,
     string QrCode,
-    string Status);
+    string Status,
+    string BankBin,
+    string AccountNumber,
+    string AccountName,
+    decimal Amount,
+    string Description);
 
 public sealed record PayOsWebhookData(
     long OrderCode,
     decimal Amount,
+    string Currency,
     string Description,
     string Reference,
     string Code,
-    string? TransactionId);
+    string? TransactionId,
+    string? PaymentLinkId);
 
 public sealed record PayOsCreatePayoutRequest(
     string IdempotencyKey,
@@ -45,6 +56,12 @@ public sealed record PayOsCreatePayoutRequest(
     string Description);
 
 public sealed record PayOsCreatePayoutResponse(
+    string PayoutId,
+    string Status,
+    string? ErrorCode,
+    string? ErrorMessage);
+
+public sealed record PayOsPayoutStatusResponse(
     string PayoutId,
     string Status,
     string? ErrorCode,

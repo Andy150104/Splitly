@@ -76,6 +76,11 @@ public sealed class PaymentOrder : AuditableEntity, IAggregateRoot
             return;
         }
 
+        if (Status != PaymentOrderStatus.Pending)
+        {
+            throw new InvalidOperationException($"A {Status} payment order cannot be marked as collected.");
+        }
+
         Status = PaymentOrderStatus.Collected;
         CollectedAtUtc = collectedAtUtc;
     }

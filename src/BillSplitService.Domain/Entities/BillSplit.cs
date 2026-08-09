@@ -74,6 +74,11 @@ public sealed class BillSplit : BaseEntity
         DateTimeOffset? paidAtUtc = null,
         Guid? confirmedByMemberId = null)
     {
+        if (Status == BillSplitStatus.Cancelled)
+        {
+            throw new InvalidOperationException("A cancelled bill split cannot receive a payment.");
+        }
+
         var normalizedAmount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
         var remainingAmount = Amount - PaidAmount;
 

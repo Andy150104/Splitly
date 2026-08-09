@@ -43,6 +43,11 @@ public sealed class RetryPayoutHandler(
                 request.AccountHolderName ?? payout.AccountHolderName);
         }
 
+        // A deliberate admin retry is a new provider request. Transient/unknown transport
+        // retries inside the worker keep the same key, but a terminal reviewed attempt must
+        // receive a new idempotency key or PayOS can replay the previous failed request.
+        payout.PrepareRetry(Guid.NewGuid().ToString("D"));
+
         string outboxPayload = JsonSerializer.Serialize(new
         {
             PaymentOrderId = payout.PaymentOrderId,

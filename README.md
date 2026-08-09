@@ -130,6 +130,10 @@ POST   /api/bills/{billId}/publish
 POST   /api/bills/{billId}/cancel
 POST   /api/bills/{billId}/reminders
 POST   /api/bills/{billId}/members/{memberId}/manual-payments
+
+POST   /api/bill-splits/{billSplitId}/payment-order
+GET    /api/payment-orders/{id}
+POST   /api/integrations/payos/webhook
 ```
 
 Protected endpoints use the encrypted JWE access token returned by login verification:
@@ -146,5 +150,16 @@ dotnet test BillSplitService.slnx
 dotnet run --project src/BillSplitService.Api
 ```
 
-Online payment providers, webhooks, refunds, OCR and automatic overdue scheduling are intentionally
-outside this MVP. Their persistence boundaries are ready to be added without changing the API layer.
+## PayOS collection and automatic payout
+
+The current payment flow uses PayOS `PaymentOrder` collection and a verified PayOS webhook to update
+`PaymentOrder`, `BillSplit`, `Payment`, and `Bill` state. A payout outbox worker then submits and polls
+the payout to the bill owner's beneficiary account. See
+`docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md` and `docs/AUTO_PAYMENT_STATUS_FIX.md`.
+
+Keep PayOS credentials outside source control. Configure `PayOS:ClientId`, `PayOS:ApiKey`,
+`PayOS:ChecksumKey`, and the payout-channel `PayOS:PayoutChecksumKey` with environment variables or
+user secrets. Register a publicly reachable HTTPS webhook URL ending in
+`/api/integrations/payos/webhook`.
+
+Refunds, OCR and automatic overdue scheduling remain outside this MVP.

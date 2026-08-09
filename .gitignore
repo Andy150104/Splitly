@@ -42,3 +42,8 @@ logs/
 ## User secrets / local configuration (avoid committing secrets)
 appsettings.local.json
 *.local.json
+
+## DotEnv local secrets
+.env
+.env.*
+!.env.example

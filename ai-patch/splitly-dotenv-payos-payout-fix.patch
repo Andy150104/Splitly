@@ -1,0 +1,194 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..0f16039
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,16 @@
++# Copy this file to .env and fill in LOCAL values only.
++# ASP.NET Core maps double underscores (__) to configuration colons (:).
++
++ConnectionStrings__DefaultConnection=Host=localhost;Port=5432;Database=bill_split_service;Username=admin;Password=CHANGE_ME
++
++# payOS collection/payment channel credentials
++PayOS__ClientId=YOUR_COLLECTION_CLIENT_ID
++PayOS__ApiKey=YOUR_COLLECTION_API_KEY
++PayOS__ChecksumKey=YOUR_COLLECTION_CHECKSUM_KEY
++
++# payOS transfer/payout channel credentials (Kênh chuyển tiền)
++PayOS__PayoutClientId=YOUR_PAYOUT_CLIENT_ID
++PayOS__PayoutApiKey=YOUR_PAYOUT_API_KEY
++PayOS__PayoutChecksumKey=YOUR_PAYOUT_CHECKSUM_KEY
++
++PayOS__BaseUrl=https://api-merchant.payos.vn
+diff --git a/.gitignore b/.gitignore
+index c869d93..cc1909d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -42,3 +42,8 @@ logs/
+ ## User secrets / local configuration (avoid committing secrets)
+ appsettings.local.json
+ *.local.json
++
++## DotEnv local secrets
++.env
++.env.*
++!.env.example
+diff --git a/src/BillSplitService.Api/Configuration/DotEnvLoader.cs b/src/BillSplitService.Api/Configuration/DotEnvLoader.cs
+new file mode 100644
+index 0000000..73b2f9a
+--- /dev/null
++++ b/src/BillSplitService.Api/Configuration/DotEnvLoader.cs
+@@ -0,0 +1,75 @@
++namespace BillSplitService.Api.Configuration;
++
++internal static class DotEnvLoader
++{
++    private const string FileName = ".env";
++
++    public static void Load()
++    {
++        string? path = FindEnvFile(Directory.GetCurrentDirectory());
++        if (path is null)
++        {
++            return;
++        }
++
++        foreach (string rawLine in File.ReadLines(path))
++        {
++            string line = rawLine.Trim();
++            if (line.Length == 0 || line.StartsWith('#'))
++            {
++                continue;
++            }
++
++            if (line.StartsWith("export ", StringComparison.Ordinal))
++            {
++                line = line[7..].TrimStart();
++            }
++
++            int separatorIndex = line.IndexOf('=');
++            if (separatorIndex <= 0)
++            {
++                continue;
++            }
++
++            string key = line[..separatorIndex].Trim();
++            if (key.Length == 0 || Environment.GetEnvironmentVariable(key) is not null)
++            {
++                continue;
++            }
++
++            string value = Unquote(line[(separatorIndex + 1)..].Trim());
++            Environment.SetEnvironmentVariable(key, value);
++        }
++    }
++
++    private static string? FindEnvFile(string startDirectory)
++    {
++        DirectoryInfo? directory = new(startDirectory);
++        while (directory is not null)
++        {
++            string candidate = Path.Combine(directory.FullName, FileName);
++            if (File.Exists(candidate))
++            {
++                return candidate;
++            }
++
++            directory = directory.Parent;
++        }
++
++        return null;
++    }
++
++    private static string Unquote(string value)
++    {
++        if (value.Length < 2)
++        {
++            return value;
++        }
++
++        char first = value[0];
++        char last = value[^1];
++        return (first == '"' && last == '"') || (first == '\'' && last == '\'')
++            ? value[1..^1]
++            : value;
++    }
++}
+diff --git a/src/BillSplitService.Api/Program.cs b/src/BillSplitService.Api/Program.cs
+index 6767845..b27fc71 100644
+--- a/src/BillSplitService.Api/Program.cs
++++ b/src/BillSplitService.Api/Program.cs
+@@ -7,11 +7,14 @@ using System.Text.Json.Serialization;
+ using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Api.Services;
+ using BillSplitService.Api.Authorization;
++using BillSplitService.Api.Configuration;
+ using BillSplitService.Domain.Enums;
+ using BillSplitService.Infrastructure.Persistence;
+ using Microsoft.EntityFrameworkCore;
+ using Microsoft.OpenApi;
+ 
++DotEnvLoader.Load();
++
+ var builder = WebApplication.CreateBuilder(args);
+ 
+ builder.Logging.ClearProviders();
+diff --git a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+index 81395c4..0353564 100644
+--- a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
++++ b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+@@ -15,6 +15,8 @@ internal sealed class PayOsService : IPayOsService
+     private readonly string _clientId;
+     private readonly string _apiKey;
+     private readonly string _checksumKey;
++    private readonly string _payoutClientId;
++    private readonly string _payoutApiKey;
+     private readonly string _payoutChecksumKey;
+     private readonly string _baseUrl;
+ 
+@@ -28,6 +30,8 @@ internal sealed class PayOsService : IPayOsService
+         _clientId = configuration["PayOS:ClientId"] ?? string.Empty;
+         _apiKey = configuration["PayOS:ApiKey"] ?? string.Empty;
+         _checksumKey = configuration["PayOS:ChecksumKey"] ?? string.Empty;
++        _payoutClientId = configuration["PayOS:PayoutClientId"] ?? string.Empty;
++        _payoutApiKey = configuration["PayOS:PayoutApiKey"] ?? string.Empty;
+         _payoutChecksumKey = configuration["PayOS:PayoutChecksumKey"] ?? string.Empty;
+         _baseUrl = (configuration["PayOS:BaseUrl"] ?? "https://api-merchant.payos.vn").TrimEnd('/');
+ 
+@@ -214,7 +218,7 @@ internal sealed class PayOsService : IPayOsService
+         string signature = CreatePayoutSignature(payload, _payoutChecksumKey);
+ 
+         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "/v1/payouts");
+-        AddAuthenticationHeaders(httpRequest);
++        AddPayoutAuthenticationHeaders(httpRequest);
+         httpRequest.Headers.Add("x-idempotency-key", request.IdempotencyKey);
+         httpRequest.Headers.Add("x-signature", signature);
+         httpRequest.Content = JsonContent.Create(payload);
+@@ -272,7 +276,7 @@ internal sealed class PayOsService : IPayOsService
+         using var httpRequest = new HttpRequestMessage(
+             HttpMethod.Get,
+             $"/v1/payouts/{Uri.EscapeDataString(payoutId)}");
+-        AddAuthenticationHeaders(httpRequest);
++        AddPayoutAuthenticationHeaders(httpRequest);
+ 
+         try
+         {
+@@ -396,10 +400,16 @@ internal sealed class PayOsService : IPayOsService
+         }
+     }
+ 
++    private void AddPayoutAuthenticationHeaders(HttpRequestMessage request)
++    {
++        request.Headers.Add("x-client-id", _payoutClientId);
++        request.Headers.Add("x-api-key", _payoutApiKey);
++    }
++
+     private void EnsurePayoutCredentials()
+     {
+-        if (string.IsNullOrWhiteSpace(_clientId) ||
+-            string.IsNullOrWhiteSpace(_apiKey) ||
++        if (string.IsNullOrWhiteSpace(_payoutClientId) ||
++            string.IsNullOrWhiteSpace(_payoutApiKey) ||
+             string.IsNullOrWhiteSpace(_payoutChecksumKey))
+         {
+             throw new InvalidOperationException("PayOS payout credentials are not configured.");

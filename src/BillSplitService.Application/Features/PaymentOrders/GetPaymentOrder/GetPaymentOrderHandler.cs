@@ -5,15 +5,29 @@ using BillSplitService.Domain.Entities;
 namespace BillSplitService.Application.Features.PaymentOrders.GetPaymentOrder;
 
 public sealed class GetPaymentOrderHandler(
-    IPaymentOrderRepository paymentOrderRepository)
+    IPaymentOrderRepository paymentOrderRepository,
+    IBillRepository billRepository)
 {
     public async Task<Result<Response>> HandleAsync(
+        Guid actorMemberId,
         Guid paymentOrderId,
         CancellationToken cancellationToken = default)
     {
         PaymentOrder? order = await paymentOrderRepository.GetByIdAsync(paymentOrderId, cancellationToken);
         if (order is null)
         {
+            return Result<Response>.Failure(
+                ResultErrorType.NotFound,
+                "PaymentOrderNotFound",
+                "Payment order was not found.");
+        }
+
+        Bill? bill = await billRepository.GetWithSplitsByIdAsync(order.BillId, cancellationToken);
+        BillSplit? split = bill?.Splits.SingleOrDefault(item => item.Id == order.BillSplitId);
+        if (bill is null || split is null ||
+            (actorMemberId != bill.CreatedByMemberId && actorMemberId != split.MemberId))
+        {
+            // Resource-scoped financial data: do not reveal whether another user's order exists.
             return Result<Response>.Failure(
                 ResultErrorType.NotFound,
                 "PaymentOrderNotFound",

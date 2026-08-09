@@ -1,6 +1,7 @@
 using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Models;
+using BillSplitService.Application.Services;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
 
@@ -8,9 +9,10 @@ namespace BillSplitService.Application.Features.Bills.PublishBill;
 
 public sealed class PublishBillHandler(
     IBillRepository billRepository,
-    IMemberPaymentAccountRepository paymentAccountRepository,
     IPayoutAccountRepository payoutAccountRepository,
+    IPaymentOrderRepository paymentOrderRepository,
     IPaymentCodeGenerator paymentCodeGenerator,
+    PayOsPaymentOrderFactory paymentOrderFactory,
     IRepository<EmailJob> emailJobRepository,
     IRepository<AuditLog> auditRepository,
     IUnitOfWork unitOfWork,
@@ -36,71 +38,84 @@ public sealed class PublishBillHandler(
         BeneficiaryPayoutAccount? payoutAccount = null;
         if (request?.PayoutAccountId is not null && request.PayoutAccountId != Guid.Empty)
         {
-            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(actorMemberId, request.PayoutAccountId.Value, cancellationToken: cancellationToken);
-        }
+            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(
+                actorMemberId,
+                request.PayoutAccountId.Value,
+                cancellationToken: cancellationToken);
 
-        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(actorMemberId, cancellationToken);
-
-        if (payoutAccount is not null)
-        {
-            bill.ConfigureConnectedPaymentDestination(
-                payoutAccount.Id,
-                payoutAccount.BankBin,
-                payoutAccount.BankName,
-                payoutAccount.AccountNumber,
-                payoutAccount.AccountHolderName);
-        }
-        else
-        {
-            MemberPaymentAccount? connectedAccount =
-                await paymentAccountRepository.GetDefaultConnectedAsync(actorMemberId, cancellationToken);
-            if (connectedAccount is not null)
-            {
-                bill.ConfigureConnectedPaymentDestination(
-                    connectedAccount.Id,
-                    connectedAccount.BankBin,
-                    connectedAccount.BankName,
-                    connectedAccount.AccountNumber,
-                    connectedAccount.AccountName);
-            }
-            else if (!bill.HasVietQrPaymentDestination)
+            if (payoutAccount is null || !payoutAccount.IsActive)
             {
                 return Result<Response>.Failure(
                     ResultErrorType.Conflict,
-                    "PaymentAccountRequired",
-                    "Please configure a beneficiary payout account or VietQR receiving account before publishing this bill.");
+                    "PayoutAccountInvalid",
+                    "The selected beneficiary payout account does not exist or is not active.");
             }
         }
 
-        foreach (BillSplit split in bill.Splits)
+        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(actorMemberId, cancellationToken);
+        if (payoutAccount is null)
         {
-            if (string.IsNullOrWhiteSpace(split.PaymentCode))
-            {
-                split.AssignPaymentCode(
-                    await GenerateUniquePaymentCodeAsync(bill, cancellationToken));
-            }
+            return Result<Response>.Failure(
+                ResultErrorType.Conflict,
+                "PayoutAccountRequired",
+                "Configure an active beneficiary payout account before publishing. PayOS collection needs this snapshot for the automatic payout to the bill owner.");
         }
+
+        bill.ConfigureConnectedPaymentDestination(
+            payoutAccount.Id,
+            payoutAccount.BankBin,
+            payoutAccount.BankName,
+            payoutAccount.AccountNumber,
+            payoutAccount.AccountHolderName);
 
         DateTimeOffset now = clock.UtcNow;
         try
         {
+            foreach (BillSplit split in bill.Splits)
+            {
+                if (string.IsNullOrWhiteSpace(split.PaymentCode))
+                {
+                    split.AssignPaymentCode(await GenerateUniquePaymentCodeAsync(bill, cancellationToken));
+                }
+            }
+
+            // Validate the aggregate before calling the external provider. This only mutates
+            // the tracked in-memory aggregate; the database is persisted once below.
             bill.Publish(now);
+
+            // Auto-status requires every unpaid split to pay a PayOS PaymentOrder. A generic
+            // VietQR that transfers directly to the owner's bank account has no PayOS webhook
+            // and therefore cannot drive BillSplit.RecordPayment/RefreshPaymentStatus.
+            foreach (BillSplit split in bill.Splits.Where(item => item.RemainingAmount > 0))
+            {
+                PaymentOrder paymentOrder = await paymentOrderFactory.CreateAsync(
+                    bill,
+                    split,
+                    payoutAccount,
+                    cancellationToken);
+
+                await paymentOrderRepository.AddAsync(paymentOrder, cancellationToken);
+                await emailJobRepository.AddAsync(
+                    new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(BillSplit), split.Id, now),
+                    cancellationToken);
+            }
+
+            await auditRepository.AddAsync(
+                new AuditLog(actorMemberId, "BillPublished", nameof(Bill), bill.Id, now),
+                cancellationToken);
+
+            await unitOfWork.SaveChangesAsync(cancellationToken);
         }
         catch (InvalidOperationException exception)
         {
-            return Result<Response>.Failure(ResultErrorType.Conflict, "BillCannotBePublished", exception.Message);
+            return Result<Response>.Failure(
+                ResultErrorType.Conflict,
+                "BillPublishFailed",
+                exception.Message);
         }
 
-        foreach (BillSplit split in bill.Splits)
-        {
-            await emailJobRepository.AddAsync(
-                new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(BillSplit), split.Id, now),
-                cancellationToken);
-        }
-
-        await auditRepository.AddAsync(new AuditLog(actorMemberId, "BillPublished", nameof(Bill), bill.Id, now), cancellationToken);
-        await unitOfWork.SaveChangesAsync(cancellationToken);
-        return Result<Response>.Success(new Response(bill.Id, bill.Status.ToString(), bill.PublishedAtUtc, bill.Splits.Count));
+        return Result<Response>.Success(
+            new Response(bill.Id, bill.Status.ToString(), bill.PublishedAtUtc, bill.Splits.Count));
     }
 
     private async Task<string> GenerateUniquePaymentCodeAsync(

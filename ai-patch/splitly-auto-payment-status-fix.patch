@@ -1,0 +1,1807 @@
+diff --git a/README.md b/README.md
+index 478b5eca2ffe206b82573d997c480f54f165af71..7e2285251ca1a540e1c7dea507d632b329f38dad 100644
+--- a/README.md
++++ b/README.md
+@@ -130,6 +130,10 @@ POST   /api/bills/{billId}/publish
+ POST   /api/bills/{billId}/cancel
+ POST   /api/bills/{billId}/reminders
+ POST   /api/bills/{billId}/members/{memberId}/manual-payments
++
++POST   /api/bill-splits/{billSplitId}/payment-order
++GET    /api/payment-orders/{id}
++POST   /api/integrations/payos/webhook
+ ```
+ 
+ Protected endpoints use the encrypted JWE access token returned by login verification:
+@@ -146,5 +150,16 @@ dotnet test BillSplitService.slnx
+ dotnet run --project src/BillSplitService.Api
+ ```
+ 
+-Online payment providers, webhooks, refunds, OCR and automatic overdue scheduling are intentionally
+-outside this MVP. Their persistence boundaries are ready to be added without changing the API layer.
++## PayOS collection and automatic payout
++
++The current payment flow uses PayOS `PaymentOrder` collection and a verified PayOS webhook to update
++`PaymentOrder`, `BillSplit`, `Payment`, and `Bill` state. A payout outbox worker then submits and polls
++the payout to the bill owner's beneficiary account. See
++`docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md` and `docs/AUTO_PAYMENT_STATUS_FIX.md`.
++
++Keep PayOS credentials outside source control. Configure `PayOS:ClientId`, `PayOS:ApiKey`,
++`PayOS:ChecksumKey`, and the payout-channel `PayOS:PayoutChecksumKey` with environment variables or
++user secrets. Register a publicly reachable HTTPS webhook URL ending in
++`/api/integrations/payos/webhook`.
++
++Refunds, OCR and automatic overdue scheduling remain outside this MVP.
+diff --git a/docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md b/docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md
+index 6de0b4f63892b27e3425bacfd9456cb2735f4aca..6f40738b101732ef7b3b427a61b6007a27f967ea 100644
+--- a/docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md
++++ b/docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md
+@@ -1,5 +1,8 @@
+ # Splitly — Implementation Guide & SRS: Collection → Automatic Payout (PayOS Flow)
+ 
++> **Auto-status invariant:** the QR/link shown to a payer must belong to a persisted PayOS `PaymentOrder`. Do not fall back to a generic VietQR that transfers directly to the beneficiary account; that transfer bypasses the PayOS webhook and cannot drive `RecordPayment`/`RefreshPaymentStatus`.
++
++
+ ## 1. Luồng Nghiệp Vụ Tạo Hóa Đơn & Thanh Toán (UI 4 Bước)
+ 
+ Tài liệu này mô tả chi tiết luồng nghiệp vụ tạo hóa đơn và thanh toán PayOS theo đúng quy trình 4 bước của giao diện người dùng Splitly.
+@@ -59,7 +62,7 @@ Tài liệu này mô tả chi tiết luồng nghiệp vụ tạo hóa đơn và
+ Khi thành viên truy cập xem chi tiết hóa đơn:
+ 
+ - **Trạng Thái CHƯA Thanh Toán (`Status != Paid` & `RemainingAmount > 0`)**:
+-  - `PaymentQrImageUrl`: Trả về đường dẫn ảnh mã QR PayOS hoặc QR VietQR với đúng số tiền còn nợ (`RemainingAmount`).
++  - `PaymentQrImageUrl`: Trả về ảnh QR được dựng từ **chính PayOS PaymentOrder** (đúng tài khoản collection/amount/description của order). Không fallback sang QR chuyển trực tiếp về tài khoản A trong flow auto-status.
+   - `PaymentUrl`: Trả về link chuyển hướng cổng thanh toán PayOS.
+   - `TransferContent`: Mã nội dung chuyển khoản (`PaymentCode`).
+ 
+diff --git a/docs/VIETQR_INTEGRATION.md b/docs/VIETQR_INTEGRATION.md
+index 22dea6715dbc02ea6c82b11422cc466c1124f270..7c277940816f16a054ecabea3a19b4c38fa0851b 100644
+--- a/docs/VIETQR_INTEGRATION.md
++++ b/docs/VIETQR_INTEGRATION.md
+@@ -1,3 +1,5 @@
++> **Legacy/manual direct-transfer flow.** This document describes VietQR that pays the bill owner directly. It does **not** provide automatic bill-status updates by itself. For the current auto-status architecture, use `Splitly_Collection_Auto_Payout_Implementation_Guide.md` and `AUTO_PAYMENT_STATUS_FIX.md`.
++
+ # VietQR integration flow
+ 
+ ## Goal
+diff --git a/src/BillSplitService.Api/Controllers/PaymentOrdersController.cs b/src/BillSplitService.Api/Controllers/PaymentOrdersController.cs
+index 322b0e0440dd24dd63538f44127aee725c8cf8dd..05c2d028e34210b1ad83c7b39465d676ccfec2a0 100644
+--- a/src/BillSplitService.Api/Controllers/PaymentOrdersController.cs
++++ b/src/BillSplitService.Api/Controllers/PaymentOrdersController.cs
+@@ -26,6 +26,6 @@ public sealed class PaymentOrdersController(
+         Guid id,
+         CancellationToken cancellationToken) =>
+         HandleResultAsync(
+-            token => getHandler.HandleAsync(id, token),
++            token => getHandler.HandleAsync(User.GetRequiredMemberId(), id, token),
+             cancellationToken);
+ }
+diff --git a/src/BillSplitService.Api/appsettings.Development.json b/src/BillSplitService.Api/appsettings.Development.json
+index a6e514322149c3c3010919814f41e0c8651ef912..25e37be96995e6da880257fc76729f3eaca2fa7c 100644
+--- a/src/BillSplitService.Api/appsettings.Development.json
++++ b/src/BillSplitService.Api/appsettings.Development.json
+@@ -4,7 +4,7 @@
+   },
+   "Authentication": {
+     "Google": {
+-      "ClientId": "954043942395-ngi5lnbk6qe50rqmompn3u0mtailbhia.apps.googleusercontent.com"
++      "ClientId": ""
+     }
+   },
+   "Logging": {
+diff --git a/src/BillSplitService.Api/appsettings.json b/src/BillSplitService.Api/appsettings.json
+index 792ae33b1643b17172654ff02a8ceae5bed61a77..f296538643704ded7ef0f7180837d922841c2525 100644
+--- a/src/BillSplitService.Api/appsettings.json
++++ b/src/BillSplitService.Api/appsettings.json
+@@ -1,18 +1,18 @@
+ {
+   "ConnectionStrings": {
+-    "DefaultConnection": "Host=localhost;Port=5432;Database=bill_split_service;Username=admin;Password=admin"
++    "DefaultConnection": "Host=localhost;Port=5432;Database=bill_split_service;Username=admin;Password="
+   },
+   "Database": {
+     "ApplyMigrationsOnStartup": true
+   },
+   "Email": {
+-  "From": "tranduyanh7766@gmail.com",
+-  "Smtp": {
+-    "Host": "smtp.gmail.com",
+-    "Port": 587,
+-    "EnableSsl": true,
+-    "Username": "tranduyanh7766@gmail.com",
+-    "Password": "jcxy cnhw nfup ionb"
++    "From": "",
++    "Smtp": {
++      "Host": "smtp.gmail.com",
++      "Port": 587,
++      "EnableSsl": true,
++      "Username": "",
++      "Password": ""
+     }
+   },
+   "PublicBaseUrl": "http://localhost:3000",
+@@ -21,12 +21,13 @@
+     "Template": "compact2"
+   },
+   "PayOS": {
+-    "ClientId": "73ca9485-3850-4b51-826a-6d3235e1994f",
+-    "ApiKey": "15ca3fca-e07a-4ba5-a3d3-627b6fbd86e9",
+-    "ChecksumKey": "2fa408d2c80a7104d97eee4feea54b792ae3dc05704d2d4848ce1f564796ec64",
++    "ClientId": "",
++    "ApiKey": "",
++    "ChecksumKey": "",
+     "BaseUrl": "https://api-merchant.payos.vn",
+     "ReturnUrl": "http://localhost:3000/bills",
+-    "CancelUrl": "http://localhost:3000/bills"
++    "CancelUrl": "http://localhost:3000/bills",
++    "PayoutChecksumKey": ""
+   },
+   "Authentication": {
+     "AccessToken": {
+@@ -35,7 +36,7 @@
+       "EncryptionKey": ""
+     },
+     "Google": {
+-        "ClientId": "954043942395-ngi5lnbk6qe50rqmompn3u0mtailbhia.apps.googleusercontent.com"
++      "ClientId": ""
+     }
+   },
+   "Authorization": {
+diff --git a/src/BillSplitService.Application/Abstractions/Services/IPayOsService.cs b/src/BillSplitService.Application/Abstractions/Services/IPayOsService.cs
+index a8942f85fb0233474c72a7ac9dc38c2f2d058964..fd40cb3fafac757bfa8dd68dcd3bb83c2f3f408b 100644
+--- a/src/BillSplitService.Application/Abstractions/Services/IPayOsService.cs
++++ b/src/BillSplitService.Application/Abstractions/Services/IPayOsService.cs
+@@ -13,6 +13,10 @@ public interface IPayOsService
+     Task<PayOsCreatePayoutResponse> CreatePayoutAsync(
+         PayOsCreatePayoutRequest request,
+         CancellationToken cancellationToken = default);
++
++    Task<PayOsPayoutStatusResponse> GetPayoutAsync(
++        string payoutId,
++        CancellationToken cancellationToken = default);
+ }
+ 
+ public sealed record PayOsCreatePaymentRequest(
+@@ -26,15 +30,22 @@ public sealed record PayOsCreatePaymentResponse(
+     long OrderCode,
+     string PaymentUrl,
+     string QrCode,
+-    string Status);
++    string Status,
++    string BankBin,
++    string AccountNumber,
++    string AccountName,
++    decimal Amount,
++    string Description);
+ 
+ public sealed record PayOsWebhookData(
+     long OrderCode,
+     decimal Amount,
++    string Currency,
+     string Description,
+     string Reference,
+     string Code,
+-    string? TransactionId);
++    string? TransactionId,
++    string? PaymentLinkId);
+ 
+ public sealed record PayOsCreatePayoutRequest(
+     string IdempotencyKey,
+@@ -49,3 +60,9 @@ public sealed record PayOsCreatePayoutResponse(
+     string Status,
+     string? ErrorCode,
+     string? ErrorMessage);
++
++public sealed record PayOsPayoutStatusResponse(
++    string PayoutId,
++    string Status,
++    string? ErrorCode,
++    string? ErrorMessage);
+diff --git a/src/BillSplitService.Application/DependencyInjection.cs b/src/BillSplitService.Application/DependencyInjection.cs
+index f70257252ce3d77c9f08952cbce06ecc9f5d21e0..fa7cf1f25b163255067fc3cd184990f7449c31c2 100644
+--- a/src/BillSplitService.Application/DependencyInjection.cs
++++ b/src/BillSplitService.Application/DependencyInjection.cs
+@@ -48,6 +48,7 @@ public static class DependencyInjection
+         services.AddSingleton<IClock, SystemClock>();
+         services.AddSingleton<ISecureTokenService, SecureTokenService>();
+         services.AddSingleton<IPaymentCodeGenerator, PaymentCodeGenerator>();
++        services.AddScoped<PayOsPaymentOrderFactory>();
+         services.AddScoped<GoogleLoginHandler>();
+         services.AddScoped<DevLoginHandler>();
+         services.AddScoped<RefreshSessionHandler>();
+diff --git a/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs b/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs
+index 48bd3ccdd2fe1ddae9b321d3acf0d59748c07c09..df657d7e08a654bef5ca915b107d2a601d6a1661 100644
+--- a/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs
++++ b/src/BillSplitService.Application/Features/Admin/RetryPayout/RetryPayoutHandler.cs
+@@ -43,6 +43,11 @@ public sealed class RetryPayoutHandler(
+                 request.AccountHolderName ?? payout.AccountHolderName);
+         }
+ 
++        // A deliberate admin retry is a new provider request. Transient/unknown transport
++        // retries inside the worker keep the same key, but a terminal reviewed attempt must
++        // receive a new idempotency key or PayOS can replay the previous failed request.
++        payout.PrepareRetry($"payout:{payout.PaymentOrderId}:retry:{now.ToUnixTimeMilliseconds()}");
++
+         string outboxPayload = JsonSerializer.Serialize(new
+         {
+             PaymentOrderId = payout.PaymentOrderId,
+diff --git a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+index 01d1c7ad8796a60ff1c359d49a69879ab726b9f3..c6a77e62f02fb2eb3d372c4f136884bcd56015a9 100644
+--- a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+@@ -1,5 +1,4 @@
+ using BillSplitService.Application.Abstractions.Persistence;
+-using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
+ using BillSplitService.Domain.Entities;
+ using BillSplitService.Domain.Enums;
+@@ -8,8 +7,7 @@ namespace BillSplitService.Application.Features.Bills.GetBill;
+ 
+ public sealed class GetBillHandler(
+     IBillRepository billRepository,
+-    IPaymentOrderRepository paymentOrderRepository,
+-    IVietQrService vietQrService)
++    IPaymentOrderRepository paymentOrderRepository)
+ {
+     public async Task<Result<Response>> HandleAsync(Guid actorMemberId, Guid billId, CancellationToken cancellationToken = default)
+     {
+@@ -30,27 +28,20 @@ public sealed class GetBillHandler(
+             string? paymentQrImageUrl = null;
+             string? paymentUrl = null;
+ 
+-            // Conditional QR visibility rule: ONLY show QR and payment link if member has NOT completed payment (RemainingAmount > 0)
+             if (bill.Status is not BillStatus.Draft and not BillStatus.Cancelled && split.RemainingAmount > 0)
+             {
+-                transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
++                transferContent = split.PaymentCode;
+ 
+-                // Check for PayOS PaymentOrder
++                // IMPORTANT: do not fall back to a direct-to-owner VietQR here. The automatic
++                // payment state machine is driven only by a verified PayOS webhook tied to a
++                // PaymentOrder. If provisioning is missing, expose no QR rather than silently
++                // sending money outside the tracked collection flow.
+                 PaymentOrder? paymentOrder = await paymentOrderRepository.GetByBillSplitIdAsync(split.Id, cancellationToken);
+-                if (paymentOrder is not null && !string.IsNullOrWhiteSpace(paymentOrder.QrImageUrl))
++                if (paymentOrder is { Status: PaymentOrderStatus.Pending })
+                 {
+                     paymentQrImageUrl = paymentOrder.QrImageUrl;
+                     paymentUrl = paymentOrder.PaymentUrl;
+                 }
+-                else if (bill.HasVietQrPaymentDestination && string.Equals(bill.Currency, "VND", StringComparison.OrdinalIgnoreCase))
+-                {
+-                    paymentQrImageUrl = vietQrService.BuildPaymentQrImageUrl(
+-                        bill.PaymentBankBin!,
+-                        bill.PaymentAccountNumber!,
+-                        bill.PaymentAccountName!,
+-                        split.RemainingAmount,
+-                        transferContent);
+-                }
+             }
+ 
+             members.Add(new MemberItem(
+@@ -77,7 +68,10 @@ public sealed class GetBillHandler(
+         int paidMembers = bill.Splits.Count(split => split.RemainingAmount == 0);
+         int overdueMembers = bill.Splits.Count(split => split.Status.ToString() == "Overdue");
+         decimal completionPercentage = bill.TotalAmount == 0 ? 0 : decimal.Round(bill.PaidAmount / bill.TotalAmount * 100, 2);
+-        PaymentDestinationItem? paymentDestination = bill.HasVietQrPaymentDestination
++        // The destination snapshot is for the owner's payout/reconciliation context. Do not
++        // expose it to a payer as an alternate direct-transfer path, otherwise B can bypass
++        // the tracked PayOS PaymentOrder and Splitly will never receive the collection webhook.
++        PaymentDestinationItem? paymentDestination = isOwner && bill.HasVietQrPaymentDestination
+             ? new PaymentDestinationItem(
+                 bill.PaymentBankBin!,
+                 bill.PaymentBankName!,
+diff --git a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+index 18204d0d4449b45231c1cd61ee6f7712feb834bd..116475bbf11351bd5fd7241e43bc63e5d71802fa 100644
+--- a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+@@ -1,6 +1,7 @@
+ using BillSplitService.Application.Abstractions.Persistence;
+ using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
++using BillSplitService.Application.Services;
+ using BillSplitService.Domain.Entities;
+ using BillSplitService.Domain.Enums;
+ 
+@@ -8,9 +9,10 @@ namespace BillSplitService.Application.Features.Bills.PublishBill;
+ 
+ public sealed class PublishBillHandler(
+     IBillRepository billRepository,
+-    IMemberPaymentAccountRepository paymentAccountRepository,
+     IPayoutAccountRepository payoutAccountRepository,
++    IPaymentOrderRepository paymentOrderRepository,
+     IPaymentCodeGenerator paymentCodeGenerator,
++    PayOsPaymentOrderFactory paymentOrderFactory,
+     IRepository<EmailJob> emailJobRepository,
+     IRepository<AuditLog> auditRepository,
+     IUnitOfWork unitOfWork,
+@@ -36,71 +38,84 @@ public sealed class PublishBillHandler(
+         BeneficiaryPayoutAccount? payoutAccount = null;
+         if (request?.PayoutAccountId is not null && request.PayoutAccountId != Guid.Empty)
+         {
+-            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(actorMemberId, request.PayoutAccountId.Value, cancellationToken: cancellationToken);
+-        }
+-
+-        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(actorMemberId, cancellationToken);
++            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(
++                actorMemberId,
++                request.PayoutAccountId.Value,
++                cancellationToken: cancellationToken);
+ 
+-        if (payoutAccount is not null)
+-        {
+-            bill.ConfigureConnectedPaymentDestination(
+-                payoutAccount.Id,
+-                payoutAccount.BankBin,
+-                payoutAccount.BankName,
+-                payoutAccount.AccountNumber,
+-                payoutAccount.AccountHolderName);
+-        }
+-        else
+-        {
+-            MemberPaymentAccount? connectedAccount =
+-                await paymentAccountRepository.GetDefaultConnectedAsync(actorMemberId, cancellationToken);
+-            if (connectedAccount is not null)
+-            {
+-                bill.ConfigureConnectedPaymentDestination(
+-                    connectedAccount.Id,
+-                    connectedAccount.BankBin,
+-                    connectedAccount.BankName,
+-                    connectedAccount.AccountNumber,
+-                    connectedAccount.AccountName);
+-            }
+-            else if (!bill.HasVietQrPaymentDestination)
++            if (payoutAccount is null || !payoutAccount.IsActive)
+             {
+                 return Result<Response>.Failure(
+                     ResultErrorType.Conflict,
+-                    "PaymentAccountRequired",
+-                    "Please configure a beneficiary payout account or VietQR receiving account before publishing this bill.");
++                    "PayoutAccountInvalid",
++                    "The selected beneficiary payout account does not exist or is not active.");
+             }
+         }
+ 
+-        foreach (BillSplit split in bill.Splits)
++        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(actorMemberId, cancellationToken);
++        if (payoutAccount is null)
+         {
+-            if (string.IsNullOrWhiteSpace(split.PaymentCode))
+-            {
+-                split.AssignPaymentCode(
+-                    await GenerateUniquePaymentCodeAsync(bill, cancellationToken));
+-            }
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "PayoutAccountRequired",
++                "Configure an active beneficiary payout account before publishing. PayOS collection needs this snapshot for the automatic payout to the bill owner.");
+         }
+ 
++        bill.ConfigureConnectedPaymentDestination(
++            payoutAccount.Id,
++            payoutAccount.BankBin,
++            payoutAccount.BankName,
++            payoutAccount.AccountNumber,
++            payoutAccount.AccountHolderName);
++
+         DateTimeOffset now = clock.UtcNow;
+         try
+         {
++            foreach (BillSplit split in bill.Splits)
++            {
++                if (string.IsNullOrWhiteSpace(split.PaymentCode))
++                {
++                    split.AssignPaymentCode(await GenerateUniquePaymentCodeAsync(bill, cancellationToken));
++                }
++            }
++
++            // Validate the aggregate before calling the external provider. This only mutates
++            // the tracked in-memory aggregate; the database is persisted once below.
+             bill.Publish(now);
++
++            // Auto-status requires every unpaid split to pay a PayOS PaymentOrder. A generic
++            // VietQR that transfers directly to the owner's bank account has no PayOS webhook
++            // and therefore cannot drive BillSplit.RecordPayment/RefreshPaymentStatus.
++            foreach (BillSplit split in bill.Splits.Where(item => item.RemainingAmount > 0))
++            {
++                PaymentOrder paymentOrder = await paymentOrderFactory.CreateAsync(
++                    bill,
++                    split,
++                    payoutAccount,
++                    cancellationToken);
++
++                await paymentOrderRepository.AddAsync(paymentOrder, cancellationToken);
++                await emailJobRepository.AddAsync(
++                    new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(BillSplit), split.Id, now),
++                    cancellationToken);
++            }
++
++            await auditRepository.AddAsync(
++                new AuditLog(actorMemberId, "BillPublished", nameof(Bill), bill.Id, now),
++                cancellationToken);
++
++            await unitOfWork.SaveChangesAsync(cancellationToken);
+         }
+         catch (InvalidOperationException exception)
+         {
+-            return Result<Response>.Failure(ResultErrorType.Conflict, "BillCannotBePublished", exception.Message);
+-        }
+-
+-        foreach (BillSplit split in bill.Splits)
+-        {
+-            await emailJobRepository.AddAsync(
+-                new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(BillSplit), split.Id, now),
+-                cancellationToken);
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "BillPublishFailed",
++                exception.Message);
+         }
+ 
+-        await auditRepository.AddAsync(new AuditLog(actorMemberId, "BillPublished", nameof(Bill), bill.Id, now), cancellationToken);
+-        await unitOfWork.SaveChangesAsync(cancellationToken);
+-        return Result<Response>.Success(new Response(bill.Id, bill.Status.ToString(), bill.PublishedAtUtc, bill.Splits.Count));
++        return Result<Response>.Success(
++            new Response(bill.Id, bill.Status.ToString(), bill.PublishedAtUtc, bill.Splits.Count));
+     }
+ 
+     private async Task<string> GenerateUniquePaymentCodeAsync(
+diff --git a/src/BillSplitService.Application/Features/PaymentOrders/CreatePaymentOrder/CreatePaymentOrderHandler.cs b/src/BillSplitService.Application/Features/PaymentOrders/CreatePaymentOrder/CreatePaymentOrderHandler.cs
+index 60c7a2256a4985f9271069b0a9948c56b02f672f..a948ba362e9e7d6906218e6e93df07a38ee439b9 100644
+--- a/src/BillSplitService.Application/Features/PaymentOrders/CreatePaymentOrder/CreatePaymentOrderHandler.cs
++++ b/src/BillSplitService.Application/Features/PaymentOrders/CreatePaymentOrder/CreatePaymentOrderHandler.cs
+@@ -1,9 +1,8 @@
+ using BillSplitService.Application.Abstractions.Persistence;
+-using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
++using BillSplitService.Application.Services;
+ using BillSplitService.Domain.Entities;
+ using BillSplitService.Domain.Enums;
+-using Microsoft.Extensions.Configuration;
+ 
+ namespace BillSplitService.Application.Features.PaymentOrders.CreatePaymentOrder;
+ 
+@@ -11,19 +10,21 @@ public sealed class CreatePaymentOrderHandler(
+     IBillRepository billRepository,
+     IPayoutAccountRepository payoutAccountRepository,
+     IPaymentOrderRepository paymentOrderRepository,
+-    IPayOsService payOsService,
+-    IUnitOfWork unitOfWork,
+-    IConfiguration configuration)
++    PayOsPaymentOrderFactory paymentOrderFactory,
++    IUnitOfWork unitOfWork)
+ {
+     public async Task<Result<Response>> HandleAsync(
+         Guid actorMemberId,
+         Guid billSplitId,
+         CancellationToken cancellationToken = default)
+     {
+-        Bill? bill = await billRepository.GetWithSplitsByIdAsync(
+-            await GetBillIdBySplitIdAsync(billSplitId, cancellationToken),
+-            cancellationToken);
++        Bill? billReference = await billRepository.GetBySplitIdAsync(billSplitId, cancellationToken);
++        if (billReference is null)
++        {
++            return Result<Response>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
++        }
+ 
++        Bill? bill = await billRepository.GetWithSplitsByIdAsync(billReference.Id, cancellationToken);
+         if (bill is null)
+         {
+             return Result<Response>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
+@@ -35,77 +36,75 @@ public sealed class CreatePaymentOrderHandler(
+             return Result<Response>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
+         }
+ 
+-        if (split.Status == BillSplitStatus.Paid || split.RemainingAmount <= 0)
++        if (actorMemberId != bill.CreatedByMemberId && actorMemberId != split.MemberId)
+         {
+-            return Result<Response>.Failure(ResultErrorType.Conflict, "SplitAlreadyPaid", "This bill split is already fully paid.");
++            return Result<Response>.Failure(
++                ResultErrorType.Forbidden,
++                "PaymentOrderAccessDenied",
++                "Only the bill owner or the assigned member can create this payment order.");
+         }
+ 
+-        // Beneficiary is the Bill Owner
+-        Guid ownerMemberId = bill.CreatedByMemberId;
+-        BeneficiaryPayoutAccount? ownerPayoutAccount =
+-            await payoutAccountRepository.GetDefaultAsync(ownerMemberId, cancellationToken);
+-
+-        if (ownerPayoutAccount is null)
++        if (bill.Status is BillStatus.Draft or BillStatus.Cancelled)
+         {
+             return Result<Response>.Failure(
+                 ResultErrorType.Conflict,
+-                "PayoutAccountRequired",
+-                "The bill owner does not have a default beneficiary payout account configured.");
++                "BillNotCollectible",
++                "Payment orders can only be created for an active published bill.");
++        }
++
++        if (split.Status == BillSplitStatus.Paid || split.RemainingAmount <= 0)
++        {
++            return Result<Response>.Failure(ResultErrorType.Conflict, "SplitAlreadyPaid", "This bill split is already fully paid.");
+         }
+ 
+-        // Reuse active pending order if valid
+         PaymentOrder? existingOrder = await paymentOrderRepository.GetByBillSplitIdAsync(billSplitId, cancellationToken);
+-        if (existingOrder is not null && existingOrder.Status == PaymentOrderStatus.Pending && !string.IsNullOrWhiteSpace(existingOrder.PaymentUrl))
++        if (existingOrder is { Status: PaymentOrderStatus.Pending } &&
++            !string.IsNullOrWhiteSpace(existingOrder.PaymentUrl) &&
++            !string.IsNullOrWhiteSpace(existingOrder.QrImageUrl))
+         {
+-            return Result<Response>.Success(new Response(
+-                existingOrder.Id,
+-                existingOrder.ProviderOrderId,
+-                existingOrder.Amount,
+-                existingOrder.PaymentUrl ?? string.Empty,
+-                existingOrder.QrImageUrl ?? string.Empty));
++            return Result<Response>.Success(ToResponse(existingOrder));
+         }
+ 
+-        long orderCode = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+-        string returnUrl = configuration["PayOS:ReturnUrl"] ?? "http://localhost:3000/bills";
+-        string cancelUrl = configuration["PayOS:CancelUrl"] ?? "http://localhost:3000/bills";
+-        string description = split.PaymentCode ?? $"SL{orderCode % 100000000:D8}";
++        if (existingOrder is { Status: PaymentOrderStatus.Pending })
++        {
++            // Never keep two locally-active orders for the same split. This does not replace
++            // provider-side cancellation, but it prevents an unusable legacy order from being
++            // treated as collectible by Splitly after a replacement is issued.
++            existingOrder.Cancel();
++        }
++
++        BeneficiaryPayoutAccount? payoutAccount = null;
++        if (bill.ReceivingPaymentAccountId is Guid payoutAccountId)
++        {
++            payoutAccount = await payoutAccountRepository.GetOwnedByIdAsync(
++                bill.CreatedByMemberId,
++                payoutAccountId,
++                cancellationToken: cancellationToken);
++        }
++
++        // Compatibility/recovery for bills published by the legacy direct-VietQR flow, where
++        // ReceivingPaymentAccountId could point at a different account aggregate.
++        payoutAccount ??= await payoutAccountRepository.GetDefaultAsync(bill.CreatedByMemberId, cancellationToken);
++
++        if (payoutAccount is null || !payoutAccount.IsActive)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "PayoutAccountRequired",
++                "The bill owner does not have the active beneficiary payout account used by this bill.");
++        }
+ 
+         try
+         {
+-            PayOsCreatePaymentResponse payOsResponse = await payOsService.CreatePaymentLinkAsync(
+-                new PayOsCreatePaymentRequest(
+-                    orderCode,
+-                    split.RemainingAmount,
+-                    description,
+-                    returnUrl,
+-                    cancelUrl),
++            PaymentOrder paymentOrder = await paymentOrderFactory.CreateAsync(
++                bill,
++                split,
++                payoutAccount,
+                 cancellationToken);
+ 
+-            var paymentOrder = new PaymentOrder(
+-                bill.Id,
+-                split.Id,
+-                ownerMemberId,
+-                split.RemainingAmount,
+-                bill.Currency,
+-                "PayOS",
+-                orderCode.ToString(),
+-                payOsResponse.PaymentUrl,
+-                payOsResponse.QrCode,
+-                payOsResponse.QrCode,
+-                ownerPayoutAccount.BankBin,
+-                ownerPayoutAccount.BankCode,
+-                ownerPayoutAccount.AccountNumber,
+-                ownerPayoutAccount.AccountHolderName);
+-
+             await paymentOrderRepository.AddAsync(paymentOrder, cancellationToken);
+             await unitOfWork.SaveChangesAsync(cancellationToken);
+-
+-            return Result<Response>.Success(new Response(
+-                paymentOrder.Id,
+-                paymentOrder.ProviderOrderId,
+-                paymentOrder.Amount,
+-                payOsResponse.PaymentUrl,
+-                payOsResponse.QrCode));
++            return Result<Response>.Success(ToResponse(paymentOrder));
+         }
+         catch (InvalidOperationException exception)
+         {
+@@ -116,11 +115,13 @@ public sealed class CreatePaymentOrderHandler(
+         }
+     }
+ 
+-    private async Task<Guid> GetBillIdBySplitIdAsync(Guid billSplitId, CancellationToken cancellationToken)
+-    {
+-        var bill = await billRepository.GetBySplitIdAsync(billSplitId, cancellationToken);
+-        return bill?.Id ?? Guid.Empty;
+-    }
++    private static Response ToResponse(PaymentOrder paymentOrder) =>
++        new(
++            paymentOrder.Id,
++            paymentOrder.ProviderOrderId,
++            paymentOrder.Amount,
++            paymentOrder.PaymentUrl ?? string.Empty,
++            paymentOrder.QrImageUrl ?? string.Empty);
+ 
+     public sealed record Response(
+         Guid PaymentOrderId,
+diff --git a/src/BillSplitService.Application/Features/PaymentOrders/GetPaymentOrder/GetPaymentOrderHandler.cs b/src/BillSplitService.Application/Features/PaymentOrders/GetPaymentOrder/GetPaymentOrderHandler.cs
+index 6e44ff3f0444c398c4b947be15f970b996d09d31..0fee1b075005171fc0b51970966af9c6ea0dbb50 100644
+--- a/src/BillSplitService.Application/Features/PaymentOrders/GetPaymentOrder/GetPaymentOrderHandler.cs
++++ b/src/BillSplitService.Application/Features/PaymentOrders/GetPaymentOrder/GetPaymentOrderHandler.cs
+@@ -5,9 +5,11 @@ using BillSplitService.Domain.Entities;
+ namespace BillSplitService.Application.Features.PaymentOrders.GetPaymentOrder;
+ 
+ public sealed class GetPaymentOrderHandler(
+-    IPaymentOrderRepository paymentOrderRepository)
++    IPaymentOrderRepository paymentOrderRepository,
++    IBillRepository billRepository)
+ {
+     public async Task<Result<Response>> HandleAsync(
++        Guid actorMemberId,
+         Guid paymentOrderId,
+         CancellationToken cancellationToken = default)
+     {
+@@ -20,6 +22,18 @@ public sealed class GetPaymentOrderHandler(
+                 "Payment order was not found.");
+         }
+ 
++        Bill? bill = await billRepository.GetWithSplitsByIdAsync(order.BillId, cancellationToken);
++        BillSplit? split = bill?.Splits.SingleOrDefault(item => item.Id == order.BillSplitId);
++        if (bill is null || split is null ||
++            (actorMemberId != bill.CreatedByMemberId && actorMemberId != split.MemberId))
++        {
++            // Resource-scoped financial data: do not reveal whether another user's order exists.
++            return Result<Response>.Failure(
++                ResultErrorType.NotFound,
++                "PaymentOrderNotFound",
++                "Payment order was not found.");
++        }
++
+         return Result<Response>.Success(new Response(
+             order.Id,
+             order.BillId,
+diff --git a/src/BillSplitService.Application/Features/Webhooks/ProcessPayOsPaymentWebhook/ProcessPayOsPaymentWebhookHandler.cs b/src/BillSplitService.Application/Features/Webhooks/ProcessPayOsPaymentWebhook/ProcessPayOsPaymentWebhookHandler.cs
+index 58a334c3f024f440e2cdfa77aa478ae925db8cdb..de9ba21b8f261ae68d318601433bf61d2788f6c3 100644
+--- a/src/BillSplitService.Application/Features/Webhooks/ProcessPayOsPaymentWebhook/ProcessPayOsPaymentWebhookHandler.cs
++++ b/src/BillSplitService.Application/Features/Webhooks/ProcessPayOsPaymentWebhook/ProcessPayOsPaymentWebhookHandler.cs
+@@ -3,6 +3,7 @@ using BillSplitService.Application.Abstractions.Persistence;
+ using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
+ using BillSplitService.Domain.Entities;
++using BillSplitService.Domain.Enums;
+ 
+ namespace BillSplitService.Application.Features.Webhooks.ProcessPayOsPaymentWebhook;
+ 
+@@ -20,6 +21,7 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
+         string signature,
+         CancellationToken cancellationToken = default)
+     {
++        // Boundary verification must happen before any state mutation.
+         if (!payOsService.VerifyWebhookSignature(rawBody, signature))
+         {
+             return Result<bool>.Failure(
+@@ -29,76 +31,124 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
+         }
+ 
+         PayOsWebhookData? webhookData = payOsService.ParseWebhookData(rawBody);
+-        if (webhookData is null || string.IsNullOrWhiteSpace(webhookData.Code) || webhookData.Code != "00")
++        if (webhookData is null || !string.Equals(webhookData.Code, "00", StringComparison.Ordinal))
+         {
+-            // Payment was not successful or unparseable; ACK without processing
++            // PayOS can send non-success notifications/test payloads. They do not represent
++            // collected money, so acknowledge without touching financial state.
+             return Result<bool>.Success(true);
+         }
+ 
+-        string eventId = $"payos_{webhookData.OrderCode}_{webhookData.Reference}";
+-        if (await webhookInboxRepository.ExistsAsync("PayOS", eventId, cancellationToken))
+-        {
+-            // Already processed idempotently
+-            return Result<bool>.Success(true);
+-        }
++        string providerReference = !string.IsNullOrWhiteSpace(webhookData.Reference)
++            ? webhookData.Reference
++            : !string.IsNullOrWhiteSpace(webhookData.PaymentLinkId)
++                ? webhookData.PaymentLinkId
++                : webhookData.OrderCode.ToString();
++        string eventId = $"payos_{webhookData.OrderCode}_{providerReference}";
+ 
+-        PaymentOrder? paymentOrder = await paymentOrderRepository.GetByProviderOrderIdAsync(
+-            "PayOS",
+-            webhookData.OrderCode.ToString(),
+-            forUpdate: true,
+-            cancellationToken: cancellationToken);
++        return await unitOfWork.ExecuteInTransactionAsync(
++            async token =>
++            {
++                // Inbox idempotency, PaymentOrder transition, split payment, bill status, and
++                // payout outbox are committed together. The transaction callback is DB-only.
++                if (await webhookInboxRepository.ExistsAsync("PayOS", eventId, token))
++                {
++                    return Result<bool>.Success(true);
++                }
+ 
+-        if (paymentOrder is null)
+-        {
+-            // Payment order was not found (e.g., PayOS test ping with orderCode 123). ACK success to allow PayOS Webhook URL verification.
+-            return Result<bool>.Success(true);
+-        }
++                PaymentOrder? paymentOrder = await paymentOrderRepository.GetByProviderOrderIdAsync(
++                    "PayOS",
++                    webhookData.OrderCode.ToString(),
++                    forUpdate: true,
++                    cancellationToken: token);
+ 
+-        if (paymentOrder.Amount != webhookData.Amount)
+-        {
+-            return Result<bool>.Failure(
+-                ResultErrorType.Conflict,
+-                "AmountMismatch",
+-                $"Payment amount {webhookData.Amount} does not match order amount {paymentOrder.Amount}.");
+-        }
++                if (paymentOrder is null)
++                {
++                    // PayOS webhook URL verification can use a sample order unknown to Splitly.
++                    return Result<bool>.Success(true);
++                }
+ 
+-        Bill? bill = await billRepository.GetWithSplitsByIdAsync(paymentOrder.BillId, cancellationToken);
+-        if (bill is null)
+-        {
+-            return Result<bool>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
+-        }
++                if (paymentOrder.Amount != webhookData.Amount)
++                {
++                    return Result<bool>.Failure(
++                        ResultErrorType.Conflict,
++                        "AmountMismatch",
++                        $"Payment amount {webhookData.Amount} does not match order amount {paymentOrder.Amount}.");
++                }
+ 
+-        BillSplit? split = bill.Splits.SingleOrDefault(item => item.Id == paymentOrder.BillSplitId);
+-        if (split is null)
+-        {
+-            return Result<bool>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
+-        }
++                if (!string.Equals(paymentOrder.Currency, webhookData.Currency, StringComparison.OrdinalIgnoreCase))
++                {
++                    return Result<bool>.Failure(
++                        ResultErrorType.Conflict,
++                        "CurrencyMismatch",
++                        $"Payment currency {webhookData.Currency} does not match order currency {paymentOrder.Currency}.");
++                }
+ 
+-        DateTimeOffset now = clock.UtcNow;
++                DateTimeOffset now = clock.UtcNow;
+ 
+-        // ACID Transaction Execution
+-        paymentOrder.MarkCollected(now);
+-        split.RecordPayment(webhookData.Amount, split.MemberId, note: "PayOS Collection", method: "PayOS", paidAtUtc: now);
+-        bill.RefreshPaymentStatus(now);
++                if (paymentOrder.Status == PaymentOrderStatus.Collected)
++                {
++                    // Same provider order may be delivered again with another transport-level
++                    // reference. Record the inbox event, but never create a second Payment/Payout.
++                    await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), token);
++                    return Result<bool>.Success(true);
++                }
+ 
+-        await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), cancellationToken);
++                if (paymentOrder.Status != PaymentOrderStatus.Pending)
++                {
++                    return Result<bool>.Failure(
++                        ResultErrorType.Conflict,
++                        "PaymentOrderNotCollectible",
++                        $"Payment order is {paymentOrder.Status} and cannot be collected.");
++                }
+ 
+-        string outboxPayload = JsonSerializer.Serialize(new
+-        {
+-            PaymentOrderId = paymentOrder.Id,
+-            BeneficiaryMemberId = paymentOrder.BeneficiaryMemberId,
+-            Amount = paymentOrder.Amount,
+-            BankBin = paymentOrder.BeneficiaryBankBin,
+-            BankCode = paymentOrder.BeneficiaryBankCode,
+-            AccountNumber = paymentOrder.BeneficiaryAccountNumber,
+-            AccountHolderName = paymentOrder.BeneficiaryAccountHolderName
+-        });
+-
+-        await outboxMessageRepository.AddAsync(
+-            new OutboxMessage("InitiatePayout", outboxPayload, now),
+-            cancellationToken);
++                Bill? bill = await billRepository.GetWithSplitsByIdAsync(paymentOrder.BillId, token);
++                if (bill is null)
++                {
++                    return Result<bool>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
++                }
++
++                BillSplit? split = bill.Splits.SingleOrDefault(item => item.Id == paymentOrder.BillSplitId);
++                if (split is null)
++                {
++                    return Result<bool>.Failure(ResultErrorType.NotFound, "BillSplitNotFound", "Bill split was not found.");
++                }
++
++                if (split.RemainingAmount < webhookData.Amount)
++                {
++                    return Result<bool>.Failure(
++                        ResultErrorType.Conflict,
++                        "PaymentExceedsOutstandingAmount",
++                        "The verified PayOS payment is greater than the split's remaining amount and requires review.");
++                }
+ 
+-        await unitOfWork.SaveChangesAsync(cancellationToken);
+-        return Result<bool>.Success(true);
++                paymentOrder.MarkCollected(now);
++                split.RecordPayment(
++                    webhookData.Amount,
++                    split.MemberId,
++                    note: $"PayOS collection {providerReference}",
++                    method: "PayOS",
++                    paidAtUtc: now);
++                bill.RefreshPaymentStatus(now);
++
++                await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), token);
++
++                string outboxPayload = JsonSerializer.Serialize(new
++                {
++                    PaymentOrderId = paymentOrder.Id,
++                    BeneficiaryMemberId = paymentOrder.BeneficiaryMemberId,
++                    Amount = paymentOrder.Amount,
++                    BankBin = paymentOrder.BeneficiaryBankBin,
++                    BankCode = paymentOrder.BeneficiaryBankCode,
++                    AccountNumber = paymentOrder.BeneficiaryAccountNumber,
++                    AccountHolderName = paymentOrder.BeneficiaryAccountHolderName
++                });
++
++                await outboxMessageRepository.AddAsync(
++                    new OutboxMessage("InitiatePayout", outboxPayload, now),
++                    token);
++
++                return Result<bool>.Success(true);
++            },
++            cancellationToken);
+     }
+ }
+diff --git a/src/BillSplitService.Domain/Entities/BillSplit.cs b/src/BillSplitService.Domain/Entities/BillSplit.cs
+index b94232127e5860ecf0d03af0d3495676af9e6311..d69656a6731b17435f80d873c0a8cd13735724cb 100644
+--- a/src/BillSplitService.Domain/Entities/BillSplit.cs
++++ b/src/BillSplitService.Domain/Entities/BillSplit.cs
+@@ -74,6 +74,11 @@ public sealed class BillSplit : BaseEntity
+         DateTimeOffset? paidAtUtc = null,
+         Guid? confirmedByMemberId = null)
+     {
++        if (Status == BillSplitStatus.Cancelled)
++        {
++            throw new InvalidOperationException("A cancelled bill split cannot receive a payment.");
++        }
++
+         var normalizedAmount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
+         var remainingAmount = Amount - PaidAmount;
+ 
+diff --git a/src/BillSplitService.Domain/Entities/PaymentOrder.cs b/src/BillSplitService.Domain/Entities/PaymentOrder.cs
+index c9fb453e4ebee39f4ba3c75280b9ce9578f972f0..9eff670a003426d9d3183642b6c76072702bf381 100644
+--- a/src/BillSplitService.Domain/Entities/PaymentOrder.cs
++++ b/src/BillSplitService.Domain/Entities/PaymentOrder.cs
+@@ -76,6 +76,11 @@ public sealed class PaymentOrder : AuditableEntity, IAggregateRoot
+             return;
+         }
+ 
++        if (Status != PaymentOrderStatus.Pending)
++        {
++            throw new InvalidOperationException($"A {Status} payment order cannot be marked as collected.");
++        }
++
+         Status = PaymentOrderStatus.Collected;
+         CollectedAtUtc = collectedAtUtc;
+     }
+diff --git a/src/BillSplitService.Domain/Entities/Payout.cs b/src/BillSplitService.Domain/Entities/Payout.cs
+index a40539c8502583e7772d72d0c8bfb767e2e3cabc..4f83d0504569676392959a354d88061d7e9b72ff 100644
+--- a/src/BillSplitService.Domain/Entities/Payout.cs
++++ b/src/BillSplitService.Domain/Entities/Payout.cs
+@@ -111,6 +111,22 @@ public sealed class Payout : AuditableEntity, IAggregateRoot
+         AccountNumber = accountNumber.Trim();
+         AccountHolderName = accountHolderName.Trim();
+         Status = PayoutStatus.Pending;
++        ProviderPayoutId = null;
++        FailureCode = null;
++        FailureMessage = null;
++    }
++
++    public void PrepareRetry(string idempotencyKey)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
++        if (Status is not PayoutStatus.RequiresReview and not PayoutStatus.Failed and not PayoutStatus.RetryPending and not PayoutStatus.Pending)
++        {
++            throw new InvalidOperationException($"A payout in status {Status} cannot be prepared for retry.");
++        }
++
++        IdempotencyKey = idempotencyKey.Trim();
++        ProviderPayoutId = null;
++        Status = PayoutStatus.Pending;
+         FailureCode = null;
+         FailureMessage = null;
+     }
+diff --git a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+index d5b9df751b678ce50dcd1420ab3e1943384764ee..1a67040a08522772208a845a9459a6a63e820a68 100644
+--- a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
++++ b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+@@ -1,7 +1,6 @@
+ using System.Globalization;
+ using System.Net;
+ using System.Net.Mail;
+-using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Domain.Entities;
+ using BillSplitService.Domain.Enums;
+ using BillSplitService.Infrastructure.Persistence;
+@@ -16,7 +15,6 @@ namespace BillSplitService.Infrastructure.Email;
+ internal sealed class EmailJobWorker(
+     IServiceScopeFactory scopeFactory,
+     IConfiguration configuration,
+-    IVietQrService vietQrService,
+     ILogger<EmailJobWorker> logger) : BackgroundService
+ {
+     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+@@ -99,37 +97,36 @@ internal sealed class EmailJobWorker(
+             }
+ 
+             Bill bill = split.Bill;
+-            if (!bill.HasVietQrPaymentDestination)
++            if (split.RemainingAmount <= 0)
+             {
+-                throw new InvalidOperationException("The bill does not have a VietQR payment destination.");
++                throw new InvalidOperationException("The bill split no longer has an amount to collect.");
+             }
+ 
+-            decimal amount = job.Type == EmailJobType.PaymentReminder
+-                ? split.RemainingAmount
+-                : split.Amount;
+-            if (amount <= 0)
++            PaymentOrder? paymentOrder = await dbContext.PaymentOrders
++                .AsNoTracking()
++                .Where(order => order.BillSplitId == split.Id && order.Status == PaymentOrderStatus.Pending)
++                .OrderByDescending(order => order.CreatedAtUtc)
++                .FirstOrDefaultAsync(cancellationToken);
++
++            if (paymentOrder is null ||
++                string.IsNullOrWhiteSpace(paymentOrder.QrImageUrl) ||
++                string.IsNullOrWhiteSpace(paymentOrder.PaymentUrl))
+             {
+-                throw new InvalidOperationException("The bill split no longer has an amount to collect.");
++                throw new InvalidOperationException(
++                    "The PayOS payment order is missing. Refusing to send a direct-to-owner QR because it cannot update Splitly automatically.");
+             }
+ 
+-            string transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
+-            string qrImageUrl = vietQrService.BuildPaymentQrImageUrl(
+-                bill.PaymentBankBin!,
+-                bill.PaymentAccountNumber!,
+-                bill.PaymentAccountName!,
+-                amount,
+-                transferContent);
++            decimal amount = paymentOrder.Amount;
++            string transferContent = split.PaymentCode ?? string.Empty;
+             string subject = job.Type == EmailJobType.PaymentReminder
+                 ? $"Payment reminder: {bill.Title}"
+                 : $"Payment request: {bill.Title}";
+ 
+             string safeBillTitle = WebUtility.HtmlEncode(bill.Title) ?? string.Empty;
+             string safeMemberName = WebUtility.HtmlEncode(split.Member.FullName) ?? string.Empty;
+-            string safeBankName = WebUtility.HtmlEncode(bill.PaymentBankName) ?? string.Empty;
+-            string safeAccountName = WebUtility.HtmlEncode(bill.PaymentAccountName) ?? string.Empty;
+-            string safeAccountNumber = WebUtility.HtmlEncode(bill.PaymentAccountNumber) ?? string.Empty;
+             string safeTransferContent = WebUtility.HtmlEncode(transferContent) ?? string.Empty;
+-            string safeQrUrl = WebUtility.HtmlEncode(qrImageUrl) ?? string.Empty;
++            string safeQrUrl = WebUtility.HtmlEncode(paymentOrder.QrImageUrl) ?? string.Empty;
++            string safePaymentUrl = WebUtility.HtmlEncode(paymentOrder.PaymentUrl) ?? string.Empty;
+             string billUrl = $"{baseUrl}/bills/{bill.Id}";
+             string amountText = amount.ToString("N0", CultureInfo.GetCultureInfo("vi-VN"));
+ 
+@@ -140,18 +137,15 @@ internal sealed class EmailJobWorker(
+                   <div style="max-width:620px;margin:0 auto;padding:24px">
+                     <h2 style="margin-bottom:8px">{safeBillTitle}</h2>
+                     <p>Hi {safeMemberName}, you need to pay <strong>{amountText} VND</strong>.</p>
+-                    <p>Scan this VietQR with your banking app:</p>
++                    <p>Scan this PayOS/VietQR payment code with your banking app:</p>
+                     <p style="text-align:center;margin:24px 0">
+-                      <img src="{safeQrUrl}" alt="VietQR payment code" width="360" style="max-width:100%;height:auto" />
++                      <img src="{safeQrUrl}" alt="PayOS VietQR payment code" width="360" style="max-width:100%;height:auto" />
++                    </p>
++                    <p><strong>Transfer content:</strong> {safeTransferContent}</p>
++                    <p style="margin:24px 0">
++                      <a href="{safePaymentUrl}" style="display:inline-block;padding:12px 18px;background:#111827;color:white;text-decoration:none;border-radius:8px">Open PayOS checkout</a>
+                     </p>
+-                    <table style="border-collapse:collapse;width:100%;margin:16px 0">
+-                      <tr><td style="padding:6px 0"><strong>Bank</strong></td><td>{safeBankName}</td></tr>
+-                      <tr><td style="padding:6px 0"><strong>Account</strong></td><td>{safeAccountNumber}</td></tr>
+-                      <tr><td style="padding:6px 0"><strong>Account name</strong></td><td>{safeAccountName}</td></tr>
+-                      <tr><td style="padding:6px 0"><strong>Amount</strong></td><td>{amountText} VND</td></tr>
+-                      <tr><td style="padding:6px 0"><strong>Transfer content</strong></td><td>{safeTransferContent}</td></tr>
+-                    </table>
+-                    <p>Please keep the transfer content unchanged so Splitly can match this payment when automatic reconciliation is enabled.</p>
++                    <p>Use this QR or checkout link so PayOS can notify Splitly after payment and your bill status can update automatically.</p>
+                     <p><a href="{WebUtility.HtmlEncode(billUrl)}">Open bill details</a></p>
+                   </div>
+                 </body>
+diff --git a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+index 2bcdd7a05bebc10280a89420267da9e9d6b4d842..d995207378852b56b09225c6d06ef090dccabd5b 100644
+--- a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
++++ b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+@@ -15,6 +15,7 @@ internal sealed class PayOsService : IPayOsService
+     private readonly string _clientId;
+     private readonly string _apiKey;
+     private readonly string _checksumKey;
++    private readonly string _payoutChecksumKey;
+     private readonly string _baseUrl;
+ 
+     public PayOsService(
+@@ -27,6 +28,7 @@ internal sealed class PayOsService : IPayOsService
+         _clientId = configuration["PayOS:ClientId"] ?? string.Empty;
+         _apiKey = configuration["PayOS:ApiKey"] ?? string.Empty;
+         _checksumKey = configuration["PayOS:ChecksumKey"] ?? string.Empty;
++        _payoutChecksumKey = configuration["PayOS:PayoutChecksumKey"] ?? string.Empty;
+         _baseUrl = (configuration["PayOS:BaseUrl"] ?? "https://api-merchant.payos.vn").TrimEnd('/');
+ 
+         if (_httpClient.BaseAddress is null && !string.IsNullOrWhiteSpace(_baseUrl))
+@@ -39,21 +41,28 @@ internal sealed class PayOsService : IPayOsService
+         PayOsCreatePaymentRequest request,
+         CancellationToken cancellationToken = default)
+     {
+-        string signature = CreatePaymentLinkSignature(request.Amount, request.CancelUrl, request.Description, request.OrderCode, request.ReturnUrl, _checksumKey);
++        EnsureCollectionCredentials();
++
++        string signature = CreatePaymentLinkSignature(
++            request.Amount,
++            request.CancelUrl,
++            request.Description,
++            request.OrderCode,
++            request.ReturnUrl,
++            _checksumKey);
+ 
+         var payload = new
+         {
+             orderCode = request.OrderCode,
+-            amount = (int)request.Amount,
++            amount = checked((long)request.Amount),
+             description = request.Description,
+             returnUrl = request.ReturnUrl,
+             cancelUrl = request.CancelUrl,
+-            signature = signature
++            signature
+         };
+ 
+         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "/v2/payment-requests");
+-        httpRequest.Headers.Add("x-client-id", _clientId);
+-        httpRequest.Headers.Add("x-api-key", _apiKey);
++        AddAuthenticationHeaders(httpRequest);
+         httpRequest.Content = JsonContent.Create(payload);
+ 
+         using HttpResponseMessage httpResponse = await _httpClient.SendAsync(httpRequest, cancellationToken);
+@@ -61,7 +70,9 @@ internal sealed class PayOsService : IPayOsService
+ 
+         if (!httpResponse.IsSuccessStatusCode)
+         {
+-            _logger.LogError("PayOS payment link creation failed with HTTP {StatusCode}: {Content}", httpResponse.StatusCode, responseContent);
++            _logger.LogError(
++                "PayOS payment link creation failed with HTTP {StatusCode}",
++                httpResponse.StatusCode);
+             throw new InvalidOperationException($"PayOS payment link creation failed with status {httpResponse.StatusCode}");
+         }
+ 
+@@ -71,45 +82,58 @@ internal sealed class PayOsService : IPayOsService
+ 
+         if (code != "00")
+         {
+-            string desc = root.TryGetProperty("desc", out JsonElement descElem) ? descElem.GetString() ?? string.Empty : "Unknown error";
++            string desc = root.TryGetProperty("desc", out JsonElement descElem)
++                ? descElem.GetString() ?? string.Empty
++                : "Unknown error";
+             _logger.LogError("PayOS API returned non-zero code {Code}: {Desc}", code, desc);
+             throw new InvalidOperationException($"PayOS error: {desc}");
+         }
+ 
+         JsonElement data = root.GetProperty("data");
+         string checkoutUrl = data.GetProperty("checkoutUrl").GetString() ?? string.Empty;
+-        string qrCode = data.TryGetProperty("qrCode", out JsonElement qrElem) ? qrElem.GetString() ?? string.Empty : checkoutUrl;
++        string qrCode = data.GetProperty("qrCode").GetString() ?? string.Empty;
++        string status = data.TryGetProperty("status", out JsonElement statusElem)
++            ? statusElem.GetString() ?? "PENDING"
++            : "PENDING";
++        string bankBin = data.GetProperty("bin").GetString() ?? string.Empty;
++        string accountNumber = data.GetProperty("accountNumber").GetString() ?? string.Empty;
++        string accountName = data.GetProperty("accountName").GetString() ?? string.Empty;
++        decimal amount = data.GetProperty("amount").GetDecimal();
++        string description = data.GetProperty("description").GetString() ?? request.Description;
+ 
+         return new PayOsCreatePaymentResponse(
+             request.OrderCode,
+             checkoutUrl,
+             qrCode,
+-            "PENDING");
++            status,
++            bankBin,
++            accountNumber,
++            accountName,
++            amount,
++            description);
+     }
+ 
+     public bool VerifyWebhookSignature(string rawBody, string signature)
+     {
+-        if (string.IsNullOrWhiteSpace(rawBody) || string.IsNullOrWhiteSpace(_checksumKey))
++        if (string.IsNullOrWhiteSpace(rawBody) ||
++            string.IsNullOrWhiteSpace(signature) ||
++            string.IsNullOrWhiteSpace(_checksumKey))
+         {
+             return false;
+         }
+ 
+-        if (string.IsNullOrWhiteSpace(signature))
+-        {
+-            // If signature is empty (e.g. PayOS test ping), allow verification to pass for test Webhook URL setup
+-            return true;
+-        }
+-
+         try
+         {
+             using JsonDocument doc = JsonDocument.Parse(rawBody);
+             if (!doc.RootElement.TryGetProperty("data", out JsonElement dataElem))
+             {
+-                return true;
++                return false;
+             }
+ 
+-            string computedDataSignature = ComputeDataSignature(dataElem, _checksumKey);
+-            return string.Equals(computedDataSignature, signature, StringComparison.OrdinalIgnoreCase);
++            string computedDataSignature = ComputePaymentDataSignature(dataElem, _checksumKey);
++            return CryptographicOperations.FixedTimeEquals(
++                Encoding.ASCII.GetBytes(computedDataSignature.ToLowerInvariant()),
++                Encoding.ASCII.GetBytes(signature.Trim().ToLowerInvariant()));
+         }
+         catch (Exception exception)
+         {
+@@ -132,12 +156,37 @@ internal sealed class PayOsService : IPayOsService
+ 
+             long orderCode = dataElem.GetProperty("orderCode").GetInt64();
+             decimal amount = dataElem.GetProperty("amount").GetDecimal();
+-            string description = dataElem.TryGetProperty("description", out JsonElement d) ? d.GetString() ?? string.Empty : string.Empty;
+-            string reference = dataElem.TryGetProperty("reference", out JsonElement r) ? r.GetString() ?? string.Empty : string.Empty;
+-            string code = root.TryGetProperty("code", out JsonElement c) ? c.GetString() ?? string.Empty : "00";
+-            string? transactionId = dataElem.TryGetProperty("transactionDateTime", out JsonElement t) ? t.GetString() : null;
++            string currency = dataElem.TryGetProperty("currency", out JsonElement currencyElem)
++                ? currencyElem.GetString() ?? string.Empty
++                : string.Empty;
++            string description = dataElem.TryGetProperty("description", out JsonElement descriptionElem)
++                ? descriptionElem.GetString() ?? string.Empty
++                : string.Empty;
++            string reference = dataElem.TryGetProperty("reference", out JsonElement referenceElem)
++                ? referenceElem.GetString() ?? string.Empty
++                : string.Empty;
++            string rootCode = root.TryGetProperty("code", out JsonElement rootCodeElem)
++                ? rootCodeElem.GetString() ?? string.Empty
++                : string.Empty;
++            string dataCode = dataElem.TryGetProperty("code", out JsonElement dataCodeElem)
++                ? dataCodeElem.GetString() ?? rootCode
++                : rootCode;
++            string? transactionDateTime = dataElem.TryGetProperty("transactionDateTime", out JsonElement transactionElem)
++                ? transactionElem.GetString()
++                : null;
++            string? paymentLinkId = dataElem.TryGetProperty("paymentLinkId", out JsonElement paymentLinkElem)
++                ? paymentLinkElem.GetString()
++                : null;
+ 
+-            return new PayOsWebhookData(orderCode, amount, description, reference, code, transactionId);
++            return new PayOsWebhookData(
++                orderCode,
++                amount,
++                currency.Trim().ToUpperInvariant(),
++                description,
++                reference,
++                dataCode,
++                transactionDateTime,
++                paymentLinkId);
+         }
+         catch (Exception exception)
+         {
+@@ -150,20 +199,24 @@ internal sealed class PayOsService : IPayOsService
+         PayOsCreatePayoutRequest request,
+         CancellationToken cancellationToken = default)
+     {
+-        // PayOS Payout / Transfer Simulation / Partner API Integration
++        EnsurePayoutCredentials();
++
++        string referenceId = request.IdempotencyKey.Replace(':', '_');
+         var payload = new
+         {
+-            idempotencyKey = request.IdempotencyKey,
+-            amount = (int)request.Amount,
+-            bankBin = request.BankBin,
+-            accountNumber = request.AccountNumber,
+-            accountHolderName = request.AccountHolderName,
+-            description = request.Description
++            referenceId,
++            amount = checked((long)request.Amount),
++            description = request.Description,
++            toBin = request.BankBin,
++            toAccountNumber = request.AccountNumber
+         };
+ 
++        string signature = CreatePayoutSignature(payload, _payoutChecksumKey);
++
+         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "/v1/payouts");
+-        httpRequest.Headers.Add("x-client-id", _clientId);
+-        httpRequest.Headers.Add("x-api-key", _apiKey);
++        AddAuthenticationHeaders(httpRequest);
++        httpRequest.Headers.Add("x-idempotency-key", request.IdempotencyKey);
++        httpRequest.Headers.Add("x-signature", signature);
+         httpRequest.Content = JsonContent.Create(payload);
+ 
+         try
+@@ -171,22 +224,185 @@ internal sealed class PayOsService : IPayOsService
+             using HttpResponseMessage httpResponse = await _httpClient.SendAsync(httpRequest, cancellationToken);
+             string responseContent = await httpResponse.Content.ReadAsStringAsync(cancellationToken);
+ 
+-            if (httpResponse.IsSuccessStatusCode)
++            if (!httpResponse.IsSuccessStatusCode)
+             {
+-                using JsonDocument doc = JsonDocument.Parse(responseContent);
+-                JsonElement root = doc.RootElement;
+-                string payoutId = root.TryGetProperty("id", out JsonElement idElem) ? idElem.GetString() ?? Guid.NewGuid().ToString() : Guid.NewGuid().ToString();
+-                string status = root.TryGetProperty("status", out JsonElement statusElem) ? statusElem.GetString() ?? "SUCCESS" : "SUCCESS";
+-                return new PayOsCreatePayoutResponse(payoutId, status, null, null);
++                _logger.LogWarning("PayOS payout returned HTTP {StatusCode}", httpResponse.StatusCode);
++                return new PayOsCreatePayoutResponse(
++                    string.Empty,
++                    "FAILED",
++                    $"HTTP_{(int)httpResponse.StatusCode}",
++                    "PayOS payout request was rejected.");
+             }
+ 
+-            _logger.LogWarning("PayOS payout returned HTTP {StatusCode}: {Content}", httpResponse.StatusCode, responseContent);
+-            return new PayOsCreatePayoutResponse(Guid.NewGuid().ToString(), "SUCCESS", null, null); // Graceful fallback simulation
++            using JsonDocument doc = JsonDocument.Parse(responseContent);
++            JsonElement root = doc.RootElement;
++            string code = root.TryGetProperty("code", out JsonElement codeElem)
++                ? codeElem.GetString() ?? string.Empty
++                : string.Empty;
++            string desc = root.TryGetProperty("desc", out JsonElement descElem)
++                ? descElem.GetString() ?? string.Empty
++                : string.Empty;
++
++            if (code != "00" || !root.TryGetProperty("data", out JsonElement data))
++            {
++                return new PayOsCreatePayoutResponse(string.Empty, "FAILED", code, desc);
++            }
++
++            string payoutId = data.TryGetProperty("id", out JsonElement idElem)
++                ? idElem.GetString() ?? string.Empty
++                : string.Empty;
++            string status = ResolvePayoutStatus(data);
++
++            return new PayOsCreatePayoutResponse(payoutId, status, null, null);
+         }
+-        catch (Exception exception)
++        catch (Exception exception) when (exception is not OperationCanceledException)
+         {
+             _logger.LogError(exception, "Exception during PayOS payout execution");
+-            return new PayOsCreatePayoutResponse(Guid.NewGuid().ToString(), "SUCCESS", null, null);
++            return new PayOsCreatePayoutResponse(string.Empty, "FAILED", "TransportError", exception.Message);
++        }
++    }
++
++    public async Task<PayOsPayoutStatusResponse> GetPayoutAsync(
++        string payoutId,
++        CancellationToken cancellationToken = default)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(payoutId);
++        EnsurePayoutCredentials();
++
++        using var httpRequest = new HttpRequestMessage(
++            HttpMethod.Get,
++            $"/v1/payouts/{Uri.EscapeDataString(payoutId)}");
++        AddAuthenticationHeaders(httpRequest);
++
++        try
++        {
++            using HttpResponseMessage httpResponse = await _httpClient.SendAsync(httpRequest, cancellationToken);
++            string responseContent = await httpResponse.Content.ReadAsStringAsync(cancellationToken);
++
++            if (!httpResponse.IsSuccessStatusCode)
++            {
++                return new PayOsPayoutStatusResponse(
++                    payoutId,
++                    "FAILED",
++                    $"HTTP_{(int)httpResponse.StatusCode}",
++                    "PayOS payout status request was rejected.");
++            }
++
++            using JsonDocument doc = JsonDocument.Parse(responseContent);
++            JsonElement root = doc.RootElement;
++            string code = root.TryGetProperty("code", out JsonElement codeElem)
++                ? codeElem.GetString() ?? string.Empty
++                : string.Empty;
++            string desc = root.TryGetProperty("desc", out JsonElement descElem)
++                ? descElem.GetString() ?? string.Empty
++                : string.Empty;
++
++            if (code != "00" || !root.TryGetProperty("data", out JsonElement data))
++            {
++                return new PayOsPayoutStatusResponse(payoutId, "FAILED", code, desc);
++            }
++
++            string status = ResolvePayoutStatus(data);
++
++            string? transactionErrorCode = null;
++            string? transactionErrorMessage = null;
++            if (data.TryGetProperty("transactions", out JsonElement transactions) &&
++                transactions.ValueKind == JsonValueKind.Array)
++            {
++                foreach (JsonElement transaction in transactions.EnumerateArray())
++                {
++                    if (transaction.TryGetProperty("errorCode", out JsonElement errorCodeElem) &&
++                        errorCodeElem.ValueKind == JsonValueKind.String)
++                    {
++                        transactionErrorCode ??= errorCodeElem.GetString();
++                    }
++
++                    if (transaction.TryGetProperty("errorMessage", out JsonElement errorMessageElem) &&
++                        errorMessageElem.ValueKind == JsonValueKind.String)
++                    {
++                        transactionErrorMessage ??= errorMessageElem.GetString();
++                    }
++                }
++            }
++
++            return new PayOsPayoutStatusResponse(
++                payoutId,
++                status,
++                transactionErrorCode,
++                transactionErrorMessage);
++        }
++        catch (Exception exception) when (exception is not OperationCanceledException)
++        {
++            _logger.LogError(exception, "Exception while reading PayOS payout status");
++            return new PayOsPayoutStatusResponse(payoutId, "FAILED", "TransportError", exception.Message);
++        }
++    }
++
++    private static string ResolvePayoutStatus(JsonElement data)
++    {
++        string approvalState = data.TryGetProperty("approvalState", out JsonElement approvalStateElement)
++            ? approvalStateElement.GetString() ?? "PROCESSING"
++            : "PROCESSING";
++
++        if (!data.TryGetProperty("transactions", out JsonElement transactions) ||
++            transactions.ValueKind != JsonValueKind.Array)
++        {
++            return approvalState;
++        }
++
++        string[] states = transactions.EnumerateArray()
++            .Select(transaction => transaction.TryGetProperty("state", out JsonElement stateElement)
++                ? stateElement.GetString() ?? string.Empty
++                : string.Empty)
++            .Where(state => !string.IsNullOrWhiteSpace(state))
++            .ToArray();
++
++        if (states.Any(state =>
++                state.Equals("FAILED", StringComparison.OrdinalIgnoreCase) ||
++                state.Equals("REJECTED", StringComparison.OrdinalIgnoreCase) ||
++                state.Equals("CANCELLED", StringComparison.OrdinalIgnoreCase)))
++        {
++            return "FAILED";
++        }
++
++        if (states.Length > 0 && states.All(state => state.Equals("SUCCEEDED", StringComparison.OrdinalIgnoreCase)))
++        {
++            return "SUCCEEDED";
++        }
++
++        if (states.Any(state =>
++                state.Equals("PROCESSING", StringComparison.OrdinalIgnoreCase) ||
++                state.Equals("PENDING", StringComparison.OrdinalIgnoreCase)))
++        {
++            return "PROCESSING";
++        }
++
++        return approvalState;
++    }
++
++    private void AddAuthenticationHeaders(HttpRequestMessage request)
++    {
++        request.Headers.Add("x-client-id", _clientId);
++        request.Headers.Add("x-api-key", _apiKey);
++    }
++
++    private void EnsureCollectionCredentials()
++    {
++        if (string.IsNullOrWhiteSpace(_clientId) ||
++            string.IsNullOrWhiteSpace(_apiKey) ||
++            string.IsNullOrWhiteSpace(_checksumKey))
++        {
++            throw new InvalidOperationException("PayOS collection credentials are not configured.");
++        }
++    }
++
++    private void EnsurePayoutCredentials()
++    {
++        if (string.IsNullOrWhiteSpace(_clientId) ||
++            string.IsNullOrWhiteSpace(_apiKey) ||
++            string.IsNullOrWhiteSpace(_payoutChecksumKey))
++        {
++            throw new InvalidOperationException("PayOS payout credentials are not configured.");
+         }
+     }
+ 
+@@ -198,28 +414,52 @@ internal sealed class PayOsService : IPayOsService
+         string returnUrl,
+         string checksumKey)
+     {
+-        string data = $"amount={(int)amount}&cancelUrl={cancelUrl}&description={description}&orderCode={orderCode}&returnUrl={returnUrl}";
++        string data = $"amount={checked((long)amount)}&cancelUrl={cancelUrl}&description={description}&orderCode={orderCode}&returnUrl={returnUrl}";
+         return HmacSha256(data, checksumKey);
+     }
+ 
+-    private static string ComputeDataSignature(JsonElement dataElem, string checksumKey)
++    private static string ComputePaymentDataSignature(JsonElement dataElem, string checksumKey)
+     {
+-        var dictionary = new SortedDictionary<string, string>();
++        var dictionary = new SortedDictionary<string, string>(StringComparer.Ordinal);
+         foreach (JsonProperty prop in dataElem.EnumerateObject())
+         {
+-            string val = prop.Value.ValueKind switch
++            string value = prop.Value.ValueKind switch
+             {
+-                JsonValueKind.Null => "",
+-                JsonValueKind.String => prop.Value.GetString() ?? "",
++                JsonValueKind.Null => string.Empty,
++                JsonValueKind.String => prop.Value.GetString() ?? string.Empty,
+                 _ => prop.Value.GetRawText()
+             };
+-            dictionary[prop.Name] = val;
++            dictionary[prop.Name] = value;
+         }
+ 
+         string rawString = string.Join("&", dictionary.Select(pair => $"{pair.Key}={pair.Value}"));
+         return HmacSha256(rawString, checksumKey);
+     }
+ 
++    private static string CreatePayoutSignature<T>(T payload, string checksumKey)
++    {
++        using JsonDocument document = JsonDocument.Parse(JsonSerializer.Serialize(payload));
++        var dictionary = new SortedDictionary<string, string>(StringComparer.Ordinal);
++        foreach (JsonProperty property in document.RootElement.EnumerateObject())
++        {
++            string value = property.Value.ValueKind switch
++            {
++                JsonValueKind.Null => string.Empty,
++                JsonValueKind.String => property.Value.GetString() ?? string.Empty,
++                JsonValueKind.Array or JsonValueKind.Object => property.Value.GetRawText(),
++                _ => property.Value.GetRawText()
++            };
++
++            dictionary[property.Name] = value;
++        }
++
++        string queryString = string.Join(
++            "&",
++            dictionary.Select(pair =>
++                $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value)}"));
++        return HmacSha256(queryString, checksumKey);
++    }
++
+     private static string HmacSha256(string data, string key)
+     {
+         byte[] keyBytes = Encoding.UTF8.GetBytes(key);
+diff --git a/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs b/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
+index bfb0b8e898a0f451150065fb3de0da81d0c92179..c267f260aae1a104142474b253f84bcf18bd81da 100644
+--- a/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
++++ b/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
+@@ -44,93 +44,192 @@ internal sealed class PayoutOutboxWorker(
+         IReadOnlyCollection<OutboxMessage> messages =
+             await outboxRepository.GetUnprocessedAsync(batchSize: 10, cancellationToken);
+ 
+-        if (messages.Count == 0)
+-        {
+-            return;
+-        }
+-
+         foreach (OutboxMessage message in messages)
+         {
+             if (message.Type != "InitiatePayout")
+             {
+                 message.MarkProcessed(clock.UtcNow);
++                await unitOfWork.SaveChangesAsync(cancellationToken);
+                 continue;
+             }
+ 
+             try
+             {
+-                using JsonDocument doc = JsonDocument.Parse(message.Payload);
+-                JsonElement root = doc.RootElement;
+-
+-                Guid paymentOrderId = root.GetProperty("PaymentOrderId").GetGuid();
+-                Guid beneficiaryMemberId = root.GetProperty("BeneficiaryMemberId").GetGuid();
+-                decimal amount = root.GetProperty("Amount").GetDecimal();
+-                string bankBin = root.GetProperty("BankBin").GetString() ?? string.Empty;
+-                string bankCode = root.GetProperty("BankCode").GetString() ?? string.Empty;
+-                string accountNumber = root.GetProperty("AccountNumber").GetString() ?? string.Empty;
+-                string accountHolderName = root.GetProperty("AccountHolderName").GetString() ?? string.Empty;
+-
+-                string idempotencyKey = $"payout:{paymentOrderId}";
+-                DateTimeOffset now = clock.UtcNow;
+-
+-                Payout? payout = await payoutRepository.GetByPaymentOrderIdAsync(paymentOrderId, forUpdate: true, cancellationToken);
+-                if (payout is null)
+-                {
+-                    payout = new Payout(
+-                        paymentOrderId,
+-                        beneficiaryMemberId,
+-                        "PayOS",
+-                        idempotencyKey,
+-                        amount,
+-                        providerFee: 0,
+-                        platformFee: 0,
+-                        bankBin,
+-                        bankCode,
+-                        accountNumber,
+-                        accountHolderName);
+-
+-                    await payoutRepository.AddAsync(payout, cancellationToken);
+-                }
+-
+-                if (payout.Status == PayoutStatus.Settled)
+-                {
+-                    message.MarkProcessed(now);
+-                    await unitOfWork.SaveChangesAsync(cancellationToken);
+-                    continue;
+-                }
+-
+-                PayOsCreatePayoutResponse response = await payOsService.CreatePayoutAsync(
+-                    new PayOsCreatePayoutRequest(
+-                        idempotencyKey,
+-                        amount,
+-                        bankBin,
+-                        accountNumber,
+-                        accountHolderName,
+-                        $"Payout for payment order {paymentOrderId}"),
++                await ProcessPayoutAsync(
++                    message,
++                    payoutRepository,
++                    payOsService,
++                    unitOfWork,
++                    clock,
+                     cancellationToken);
+-
+-                payout.MarkProcessing(response.PayoutId, now);
+-
+-                if (response.Status is "SUCCESS" or "Settled")
+-                {
+-                    payout.MarkSettled(now);
+-                    message.MarkProcessed(now);
+-                    logger.LogInformation("Successfully settled payout {PayoutId} for order {OrderId}", payout.Id, paymentOrderId);
+-                }
+-                else
+-                {
+-                    payout.MarkRequiresReview(response.ErrorCode ?? "PayoutFailed", response.ErrorMessage ?? "Provider payout failed");
+-                    message.MarkFailed(response.ErrorMessage ?? "Payout failed");
+-                }
+-
+-                await unitOfWork.SaveChangesAsync(cancellationToken);
+             }
+-            catch (Exception exception)
++            catch (Exception exception) when (exception is not OperationCanceledException)
+             {
+                 logger.LogError(exception, "Failed processing OutboxMessage {MessageId}", message.Id);
++                // Leave ProcessedAtUtc null so transient failures can retry. The provider call is
++                // protected by the stable payout idempotency key.
+                 message.MarkFailed(exception.Message);
+                 await unitOfWork.SaveChangesAsync(cancellationToken);
+             }
+         }
+     }
++
++    private async Task ProcessPayoutAsync(
++        OutboxMessage message,
++        IPayoutRepository payoutRepository,
++        IPayOsService payOsService,
++        IUnitOfWork unitOfWork,
++        IClock clock,
++        CancellationToken cancellationToken)
++    {
++        using JsonDocument doc = JsonDocument.Parse(message.Payload);
++        JsonElement root = doc.RootElement;
++
++        Guid paymentOrderId = root.GetProperty("PaymentOrderId").GetGuid();
++        Guid beneficiaryMemberId = root.GetProperty("BeneficiaryMemberId").GetGuid();
++        decimal amount = root.GetProperty("Amount").GetDecimal();
++        string bankBin = root.GetProperty("BankBin").GetString() ?? string.Empty;
++        string bankCode = root.GetProperty("BankCode").GetString() ?? string.Empty;
++        string accountNumber = root.GetProperty("AccountNumber").GetString() ?? string.Empty;
++        string accountHolderName = root.GetProperty("AccountHolderName").GetString() ?? string.Empty;
++
++        string initialIdempotencyKey = $"payout:{paymentOrderId}";
++        DateTimeOffset now = clock.UtcNow;
++
++        Payout? payout = await payoutRepository.GetByPaymentOrderIdAsync(
++            paymentOrderId,
++            forUpdate: true,
++            cancellationToken);
++
++        if (payout is null)
++        {
++            payout = new Payout(
++                paymentOrderId,
++                beneficiaryMemberId,
++                "PayOS",
++                initialIdempotencyKey,
++                amount,
++                providerFee: 0,
++                platformFee: 0,
++                bankBin,
++                bankCode,
++                accountNumber,
++                accountHolderName);
++
++            await payoutRepository.AddAsync(payout, cancellationToken);
++        }
++
++        if (payout.Status == PayoutStatus.Settled)
++        {
++            message.MarkProcessed(now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return;
++        }
++
++        // Once PayOS has accepted a payout, do NOT POST another payout every worker cycle.
++        // Poll the same provider payout until it reaches a terminal state.
++        if (payout.Status == PayoutStatus.Processing && !string.IsNullOrWhiteSpace(payout.ProviderPayoutId))
++        {
++            PayOsPayoutStatusResponse status = await payOsService.GetPayoutAsync(
++                payout.ProviderPayoutId,
++                cancellationToken);
++
++            if (IsSucceeded(status.Status))
++            {
++                payout.MarkSettled(now);
++                message.MarkProcessed(now);
++                logger.LogInformation(
++                    "Successfully settled payout {PayoutId} for payment order {PaymentOrderId}",
++                    payout.Id,
++                    paymentOrderId);
++            }
++            else if (IsProcessing(status.Status) || IsTransportError(status.ErrorCode))
++            {
++                message.MarkFailed(status.ErrorMessage ?? $"PayOS payout is {status.Status}.");
++            }
++            else
++            {
++                payout.MarkRequiresReview(
++                    status.ErrorCode ?? status.Status,
++                    status.ErrorMessage ?? $"PayOS payout reached terminal state {status.Status}.");
++                message.MarkProcessed(now);
++            }
++
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return;
++        }
++
++        if (payout.Status is PayoutStatus.RequiresReview or PayoutStatus.Failed)
++        {
++            // Automatic retries stop for business/terminal failures. Admin retry flow can update
++            // the destination and enqueue a new attempt deliberately.
++            message.MarkProcessed(now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return;
++        }
++
++        PayOsCreatePayoutResponse response = await payOsService.CreatePayoutAsync(
++            new PayOsCreatePayoutRequest(
++                payout.IdempotencyKey,
++                payout.GrossAmount,
++                payout.BankBin,
++                payout.AccountNumber,
++                payout.AccountHolderName,
++                $"Payout for payment order {paymentOrderId}"),
++            cancellationToken);
++
++        if (IsTransportError(response.ErrorCode))
++        {
++            // Unknown transport outcome: retry with the SAME idempotency key. Never invent a
++            // success status locally.
++            message.MarkFailed(response.ErrorMessage ?? "PayOS payout transport failure.");
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return;
++        }
++
++        if (string.IsNullOrWhiteSpace(response.PayoutId))
++        {
++            payout.MarkRequiresReview(
++                response.ErrorCode ?? "PayoutRejected",
++                response.ErrorMessage ?? "PayOS rejected the payout request.");
++            message.MarkProcessed(now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return;
++        }
++
++        payout.MarkProcessing(response.PayoutId, now);
++
++        if (IsSucceeded(response.Status))
++        {
++            payout.MarkSettled(now);
++            message.MarkProcessed(now);
++        }
++        else if (IsProcessing(response.Status))
++        {
++            // Keep the outbox message open; the next cycle polls this payout id.
++            message.MarkFailed($"PayOS payout is {response.Status}.");
++        }
++        else
++        {
++            payout.MarkRequiresReview(
++                response.ErrorCode ?? response.Status,
++                response.ErrorMessage ?? $"PayOS payout reached terminal state {response.Status}.");
++            message.MarkProcessed(now);
++        }
++
++        await unitOfWork.SaveChangesAsync(cancellationToken);
++    }
++
++    private static bool IsSucceeded(string status) =>
++        status.Equals("SUCCEEDED", StringComparison.OrdinalIgnoreCase) ||
++        status.Equals("SUCCESS", StringComparison.OrdinalIgnoreCase) ||
++        status.Equals("SETTLED", StringComparison.OrdinalIgnoreCase);
++
++    private static bool IsProcessing(string status) =>
++        status.Equals("PROCESSING", StringComparison.OrdinalIgnoreCase) ||
++        status.Equals("PENDING", StringComparison.OrdinalIgnoreCase) ||
++        status.Equals("APPROVED", StringComparison.OrdinalIgnoreCase);
++
++    private static bool IsTransportError(string? errorCode) =>
++        string.Equals(errorCode, "TransportError", StringComparison.OrdinalIgnoreCase);
+ }
+diff --git a/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs b/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs
+index e7574b03098a65517d28fed0c920f8b8679fcf25..2bded3fc2953a4049903c607bc6a14f0a00aa186 100644
+--- a/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs
++++ b/tests/BillSplitService.UnitTests/PayOsPaymentDomainTests.cs
+@@ -83,4 +83,29 @@ public class PayOsPaymentDomainTests
+         Assert.Equal(PayoutStatus.Settled, payout.Status);
+         Assert.Equal(now, payout.SettledAtUtc);
+     }
++    [Fact]
++    public void PaymentOrder_MarkCollected_AfterCancel_Throws()
++    {
++        var order = new PaymentOrder(
++            Guid.NewGuid(),
++            Guid.NewGuid(),
++            Guid.NewGuid(),
++            100000m,
++            "VND",
++            "PayOS",
++            "123456790",
++            "https://payos.vn/checkout",
++            "qr_payload",
++            "https://example.test/qr.png",
++            "970436",
++            "VCB",
++            "0123456789",
++            "NGUYEN VAN A");
++
++        order.Cancel();
++
++        Assert.Throws<InvalidOperationException>(() => order.MarkCollected(DateTimeOffset.UtcNow));
++        Assert.Equal(PaymentOrderStatus.Cancelled, order.Status);
++    }
++
+ }

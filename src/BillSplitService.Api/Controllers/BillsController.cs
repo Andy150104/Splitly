@@ -70,7 +70,7 @@ public sealed class BillsController(
         HandleResultAsync(
             token => updateBillHandler.HandleAsync(
                 User.GetRequiredMemberId(), billId, request.Title, request.TotalAmount, request.Currency,
-                request.BillDate, request.DueDate, request.Description, token),
+                request.GroupId, request.BillDate, request.DueDate, request.Description, token),
             cancellationToken);
 
     /// <summary>

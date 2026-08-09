@@ -1,0 +1,132 @@
+diff --git a/src/BillSplitService.Api/Controllers/BillsController.cs b/src/BillSplitService.Api/Controllers/BillsController.cs
+index a50499b..513ff01 100644
+--- a/src/BillSplitService.Api/Controllers/BillsController.cs
++++ b/src/BillSplitService.Api/Controllers/BillsController.cs
+@@ -70,7 +70,7 @@ public sealed class BillsController(
+         HandleResultAsync(
+             token => updateBillHandler.HandleAsync(
+                 User.GetRequiredMemberId(), billId, request.Title, request.TotalAmount, request.Currency,
+-                request.BillDate, request.DueDate, request.Description, token),
++                request.GroupId, request.BillDate, request.DueDate, request.Description, token),
+             cancellationToken);
+ 
+     /// <summary>
+diff --git a/src/BillSplitService.Application/Features/Bills/UpdateBill/UpdateBillHandler.cs b/src/BillSplitService.Application/Features/Bills/UpdateBill/UpdateBillHandler.cs
+index 6a40112..36bdf98 100644
+--- a/src/BillSplitService.Application/Features/Bills/UpdateBill/UpdateBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/UpdateBill/UpdateBillHandler.cs
+@@ -2,11 +2,13 @@ using BillSplitService.Application.Abstractions.Persistence;
+ using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
+ using BillSplitService.Domain.Entities;
++using BillSplitService.Domain.Enums;
+ 
+ namespace BillSplitService.Application.Features.Bills.UpdateBill;
+ 
+ public sealed class UpdateBillHandler(
+     IBillRepository billRepository,
++    IExpenseGroupRepository groupRepository,
+     IBillSplitCalculator splitCalculator,
+     IRepository<AuditLog> auditRepository,
+     IUnitOfWork unitOfWork,
+@@ -18,6 +20,7 @@ public sealed class UpdateBillHandler(
+         string title,
+         decimal totalAmount,
+         string currency,
++        Guid? groupId,
+         DateOnly? billDate,
+         DateOnly? dueDate,
+         string? description,
+@@ -34,9 +37,21 @@ public sealed class UpdateBillHandler(
+             return Result<bool>.Failure(ResultErrorType.Forbidden, "BillOwnerRequired", "Only the bill owner can update it.");
+         }
+ 
++        if (groupId.HasValue && groupId != bill.ExpenseGroupId)
++        {
++            ExpenseGroup? group = await groupRepository.GetDetailsAsync(groupId.Value, cancellationToken);
++            if (group is null || group.OwnerMemberId != actorMemberId || group.Status != ExpenseGroupStatus.Active)
++            {
++                return Result<bool>.Failure(
++                    ResultErrorType.Forbidden,
++                    "GroupUnavailable",
++                    "The group cannot be used for this bill.");
++            }
++        }
++
+         try
+         {
+-            bill.UpdateDraft(title, totalAmount, currency, billDate, dueDate, description);
++            bill.UpdateDraft(title, totalAmount, currency, groupId, billDate, dueDate, description);
+             if (bill.SplitMethod == Domain.Enums.BillSplitMethod.Equal && bill.Splits.Count > 0)
+             {
+                 var allocations = splitCalculator
+diff --git a/src/BillSplitService.Domain/Entities/Bill.cs b/src/BillSplitService.Domain/Entities/Bill.cs
+index fee9aef..3c0dddf 100644
+--- a/src/BillSplitService.Domain/Entities/Bill.cs
++++ b/src/BillSplitService.Domain/Entities/Bill.cs
+@@ -84,6 +84,7 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+         string title,
+         decimal totalAmount,
+         string currency,
++        Guid? expenseGroupId,
+         DateOnly? billDate,
+         DateOnly? dueDate,
+         string? description)
+@@ -110,6 +111,7 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+         Title = title.Trim();
+         TotalAmount = decimal.Round(totalAmount, 2, MidpointRounding.AwayFromZero);
+         Currency = normalizedCurrency;
++        ExpenseGroupId = expenseGroupId;
+         BillDate = billDate;
+         DueDate = dueDate;
+         Description = description?.Trim();
+diff --git a/tests/BillSplitService.UnitTests/BillGroupAssociationTests.cs b/tests/BillSplitService.UnitTests/BillGroupAssociationTests.cs
+new file mode 100644
+index 0000000..361941f
+--- /dev/null
++++ b/tests/BillSplitService.UnitTests/BillGroupAssociationTests.cs
+@@ -0,0 +1,44 @@
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.UnitTests;
++
++public sealed class BillGroupAssociationTests
++{
++    [Fact]
++    public void UpdateDraft_WhenGroupIsSelected_UpdatesExpenseGroupAssociation()
++    {
++        var ownerId = Guid.NewGuid();
++        var groupId = Guid.NewGuid();
++        var bill = new Bill("Shared bill", 100_000m, "VND", ownerId);
++
++        bill.UpdateDraft(
++            "Shared bill",
++            100_000m,
++            "VND",
++            groupId,
++            null,
++            null,
++            null);
++
++        Assert.Equal(groupId, bill.ExpenseGroupId);
++    }
++
++    [Fact]
++    public void UpdateDraft_WhenGroupIsCleared_RemovesExpenseGroupAssociation()
++    {
++        var ownerId = Guid.NewGuid();
++        var groupId = Guid.NewGuid();
++        var bill = new Bill("Shared bill", 100_000m, "VND", ownerId, groupId);
++
++        bill.UpdateDraft(
++            "Shared bill",
++            100_000m,
++            "VND",
++            null,
++            null,
++            null,
++            null);
++
++        Assert.Null(bill.ExpenseGroupId);
++    }
++}

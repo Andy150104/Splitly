@@ -1,0 +1,148 @@
+diff --git a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+index 2b62753..3c7e64b 100644
+--- a/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
++++ b/src/BillSplitService.Infrastructure/PayOs/PayOsService.cs
+@@ -217,14 +217,50 @@ internal sealed class PayOsService : IPayOsService
+                 "PayOS payout idempotency key must be a canonical UUID.");
+         }
+ 
+-        string referenceId = $"payout_{request.IdempotencyKey.Replace('-', '_')}";
++        if (request.Amount <= 0 ||
++            request.Amount > long.MaxValue ||
++            decimal.Truncate(request.Amount) != request.Amount)
++        {
++            return new PayOsCreatePayoutResponse(
++                string.Empty,
++                "FAILED",
++                "InvalidAmount",
++                "PayOS payout amount must be a positive whole-number VND amount.");
++        }
++
++        string bankBin = request.BankBin.Trim();
++        if (bankBin.Length != 6 || bankBin.Any(character => !char.IsAsciiDigit(character)))
++        {
++            return new PayOsCreatePayoutResponse(
++                string.Empty,
++                "FAILED",
++                "InvalidBankBin",
++                "PayOS payout bank BIN must contain exactly 6 digits.");
++        }
++
++        string accountNumber = new(request.AccountNumber.Where(character => !char.IsWhiteSpace(character)).ToArray());
++        if (string.IsNullOrWhiteSpace(accountNumber) ||
++            accountNumber.Any(character => !char.IsAsciiDigit(character)))
++        {
++            return new PayOsCreatePayoutResponse(
++                string.Empty,
++                "FAILED",
++                "InvalidAccountNumber",
++                "PayOS payout destination account number must contain digits only.");
++        }
++
++        // payOS payout descriptions are limited to 25 characters. Keep the provider-facing
++        // value deterministic so a business description cannot make the transfer fail after
++        // the payment has already been collected.
++        string description = NormalizePayoutDescription(request.Description);
++        string referenceId = $"payout_{Guid.ParseExact(request.IdempotencyKey, "D"):N}";
+         var payload = new
+         {
+             referenceId,
+             amount = checked((long)request.Amount),
+-            description = request.Description,
+-            toBin = request.BankBin,
+-            toAccountNumber = request.AccountNumber
++            description,
++            toBin = bankBin,
++            toAccountNumber = accountNumber
+         };
+ 
+         string signature = CreatePayoutSignature(payload, _payoutChecksumKey);
+@@ -242,12 +278,20 @@ internal sealed class PayOsService : IPayOsService
+ 
+             if (!httpResponse.IsSuccessStatusCode)
+             {
+-                _logger.LogWarning("PayOS payout returned HTTP {StatusCode}", httpResponse.StatusCode);
++                (string errorCode, string errorMessage) = ParsePayOsErrorResponse(
++                    responseContent,
++                    $"HTTP_{(int)httpResponse.StatusCode}",
++                    "PayOS payout request was rejected.");
++                _logger.LogWarning(
++                    "PayOS payout returned HTTP {StatusCode}. Code={ErrorCode}, Desc={ErrorMessage}",
++                    httpResponse.StatusCode,
++                    errorCode,
++                    errorMessage);
+                 return new PayOsCreatePayoutResponse(
+                     string.Empty,
+                     "FAILED",
+-                    $"HTTP_{(int)httpResponse.StatusCode}",
+-                    "PayOS payout request was rejected.");
++                    errorCode,
++                    errorMessage);
+             }
+ 
+             using JsonDocument doc = JsonDocument.Parse(responseContent);
+@@ -396,6 +440,51 @@ internal sealed class PayOsService : IPayOsService
+         return approvalState;
+     }
+ 
++    private static string NormalizePayoutDescription(string? description)
++    {
++        const int maxLength = 25;
++        const string fallback = "Splitly payout";
++
++        string normalized = string.IsNullOrWhiteSpace(description)
++            ? fallback
++            : description.Trim();
++
++        return normalized.Length <= maxLength
++            ? normalized
++            : normalized[..maxLength];
++    }
++
++    private static (string Code, string Message) ParsePayOsErrorResponse(
++        string responseContent,
++        string fallbackCode,
++        string fallbackMessage)
++    {
++        if (string.IsNullOrWhiteSpace(responseContent))
++        {
++            return (fallbackCode, fallbackMessage);
++        }
++
++        try
++        {
++            using JsonDocument document = JsonDocument.Parse(responseContent);
++            JsonElement root = document.RootElement;
++            string code = root.TryGetProperty("code", out JsonElement codeElement)
++                ? codeElement.GetString() ?? fallbackCode
++                : fallbackCode;
++            string message = root.TryGetProperty("desc", out JsonElement descElement)
++                ? descElement.GetString() ?? fallbackMessage
++                : fallbackMessage;
++
++            return (
++                string.IsNullOrWhiteSpace(code) ? fallbackCode : code,
++                string.IsNullOrWhiteSpace(message) ? fallbackMessage : message);
++        }
++        catch (JsonException)
++        {
++            return (fallbackCode, fallbackMessage);
++        }
++    }
++
+     private void AddAuthenticationHeaders(HttpRequestMessage request)
+     {
+         request.Headers.Add("x-client-id", _clientId);
+diff --git a/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs b/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
+index 0c38f5a..79e9991 100644
+--- a/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
++++ b/src/BillSplitService.Infrastructure/Workers/PayoutOutboxWorker.cs
+@@ -175,7 +175,7 @@ internal sealed class PayoutOutboxWorker(
+                 payout.BankBin,
+                 payout.AccountNumber,
+                 payout.AccountHolderName,
+-                $"Payout for payment order {paymentOrderId}"),
++                "Splitly payout"),
+             cancellationToken);
+ 
+         if (IsTransportError(response.ErrorCode))
