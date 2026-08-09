@@ -19,6 +19,32 @@ internal sealed class BillRepository(BillSplitDbContext dbContext)
             .ThenInclude(split => split.Member)
             .SingleOrDefaultAsync(bill => bill.Id == id, cancellationToken);
 
+
+    public Task<Bill?> GetBySplitIdAsync(
+        Guid splitId,
+        CancellationToken cancellationToken = default) =>
+        DbContext.Bills.SingleOrDefaultAsync(
+            bill => bill.Splits.Any(split => split.Id == splitId),
+            cancellationToken);
+
+    public Task<Bill?> GetByPaymentCodeAsync(
+        string paymentCode,
+        CancellationToken cancellationToken = default) =>
+        DbContext.Bills
+            .AsSplitQuery()
+            .Include(bill => bill.Splits)
+            .ThenInclude(split => split.Payments)
+            .SingleOrDefaultAsync(
+                bill => bill.Splits.Any(split => split.PaymentCode == paymentCode),
+                cancellationToken);
+
+    public Task<bool> PaymentCodeExistsAsync(
+        string paymentCode,
+        CancellationToken cancellationToken = default) =>
+        DbContext.BillSplits.AnyAsync(
+            split => split.PaymentCode == paymentCode,
+            cancellationToken);
+
     public Task<Bill?> GetDetailsAsync(
         Guid id,
         CancellationToken cancellationToken = default) =>

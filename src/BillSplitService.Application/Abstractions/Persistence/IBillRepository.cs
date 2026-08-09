@@ -11,6 +11,17 @@ public interface IBillRepository : IRepository<Bill>
 
     Task<Bill?> GetDetailsAsync(Guid id, CancellationToken cancellationToken = default);
 
+    Task<Bill?> GetBySplitIdAsync(Guid splitId, CancellationToken cancellationToken = default);
+
+
+    Task<Bill?> GetByPaymentCodeAsync(
+        string paymentCode,
+        CancellationToken cancellationToken = default);
+
+    Task<bool> PaymentCodeExistsAsync(
+        string paymentCode,
+        CancellationToken cancellationToken = default);
+
     Task<PagedResult<Bill>> ListOwnedAsync(
         Guid ownerMemberId,
         PageRequest pageRequest,

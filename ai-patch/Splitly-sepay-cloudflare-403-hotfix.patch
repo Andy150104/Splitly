@@ -1,0 +1,41 @@
+--- a/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
++++ b/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
+@@ -185,7 +185,14 @@
+             string basic = Convert.ToBase64String(
+                 Encoding.UTF8.GetBytes($"{clientId}:{clientSecret}"));
+ 
+-            using var request = new HttpRequestMessage(HttpMethod.Post, "v1/token");
++            using var request = new HttpRequestMessage(HttpMethod.Post, "v1/token")
++            {
++                // SePay documents the token endpoint as
++                // application/x-www-form-urlencoded even though the body is empty.
++                // Sending an explicit content type also avoids upstream/WAF rules
++                // treating this as an unusual body-less POST.
++                Content = new FormUrlEncodedContent([])
++            };
+             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+ 
+             using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
+@@ -234,8 +241,21 @@
+             body = body[..1000];
+         }
+ 
++        string endpoint = response.RequestMessage?.RequestUri?.PathAndQuery ?? "unknown endpoint";
++        string? contentType = response.Content.Headers.ContentType?.MediaType;
++
++        if (response.StatusCode == HttpStatusCode.Forbidden &&
++            string.Equals(contentType, "text/html", StringComparison.OrdinalIgnoreCase) &&
++            body.Contains("Cloudflare", StringComparison.OrdinalIgnoreCase))
++        {
++            throw new InvalidOperationException(
++                $"SePay Bank Hub request '{endpoint}' was blocked by Cloudflare (HTTP 403). " +
++                "This response came from the upstream edge/WAF before the Bank Hub API returned its normal JSON error. " +
++                "Retry from a network without VPN/proxy, verify the sandbox hostname, and contact SePay if the same request is blocked from your public IP.");
++        }
++
+         throw new InvalidOperationException(
+-            $"SePay Bank Hub returned HTTP {(int)response.StatusCode}. {body}".Trim());
++            $"SePay Bank Hub request '{endpoint}' returned HTTP {(int)response.StatusCode}. {body}".Trim());
+     }
+ 
+     private static bool IsTruthy(string? value) =>

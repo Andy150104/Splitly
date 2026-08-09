@@ -1,0 +1,1132 @@
+diff --git a/docs/VIETQR_INTEGRATION.md b/docs/VIETQR_INTEGRATION.md
+new file mode 100644
+index 0000000..22dea67
+--- /dev/null
++++ b/docs/VIETQR_INTEGRATION.md
+@@ -0,0 +1,94 @@
++# VietQR integration flow
++
++## Goal
++
++When the bill owner publishes a VND bill, every `BillSplit` receives a payment email containing a VietQR that points to the owner's bank account and pre-fills that member's amount.
++
++The payment destination is stored on the **bill** as a snapshot. This is intentional: changing a bank account for a future bill must not silently change old payment instructions.
++
++## API flow
++
++### 1. Get the VietQR bank directory
++
++```http
++GET /api/vietqr/banks
++Authorization: Bearer <access-token>
++```
++
++Use the returned `bin` and bank display name in the UI bank selector.
++
++### 2. Create the bill, add members, and calculate splits
++
++Use the existing bill endpoints.
++
++### 3. Configure the owner's receiving bank account
++
++```http
++PUT /api/bills/{billId}/vietqr-payment
++Authorization: Bearer <access-token>
++Content-Type: application/json
++
++{
++  "bankBin": "970415",
++  "bankName": "VietinBank",
++  "accountNumber": "113366668888",
++  "accountName": "TRAN DUY ANH"
++}
++```
++
++This operation is owner-only and draft-only. The bill must use `VND`.
++
++### 4. Publish the bill
++
++```http
++POST /api/bills/{billId}/publish
++Authorization: Bearer <access-token>
++```
++
++Publishing creates one `PaymentRequest` email job **per `BillSplit`**. The job references the split ID instead of only the bill ID, so the email worker knows the exact amount for that recipient.
++
++The generated transfer content is:
++
++```text
++SPLITLY <BillSplitId without dashes>
++```
++
++The VietQR image URL is generated with:
++
++- bank BIN = bill owner's selected bank
++- account number = bill owner's receiving account
++- amount = member's assigned amount (or remaining amount for a reminder)
++- `addInfo` = unique Splitly transfer content
++- account name = bill owner's beneficiary name
++
++### 5. Payment reminders
++
++The existing reminder endpoint now queues a job against the specific `BillSplit`, so reminder QR codes use `RemainingAmount` instead of the original full amount.
++
++## Configuration
++
++```json
++"VietQr": {
++  "ImageBaseUrl": "https://img.vietqr.io/image",
++  "Template": "compact2"
++}
++```
++
++For production, replace `Template` with your own VietQR template ID if desired.
++
++## Important: QR generation does not confirm payment
++
++This integration only creates payment instructions / QR codes and sends them by email.
++
++Scanning and transferring money does **not** automatically change the Splitly database. To automatically mark a split as paid, add a bank transaction reconciliation integration (for example a provider/webhook such as payOS/Casso or a bank API). The unique `SPLITLY <BillSplitId>` transfer content has already been added specifically so a future webhook can map an incoming transaction back to the correct `BillSplit`.
++
++A safe future reconciliation flow is:
++
++1. Receive a signed provider webhook.
++2. Verify webhook signature and idempotency key.
++3. Parse the `SPLITLY ...` transfer content.
++4. Resolve the `BillSplit`.
++5. Validate received amount and destination account.
++6. Create `Payment` only once for the provider transaction ID.
++7. Refresh bill/split payment status.
++8. Queue confirmation email and audit log.
+diff --git a/src/BillSplitService.Api/Controllers/BillsController.cs b/src/BillSplitService.Api/Controllers/BillsController.cs
+index 945373d..a8cd971 100644
+--- a/src/BillSplitService.Api/Controllers/BillsController.cs
++++ b/src/BillSplitService.Api/Controllers/BillsController.cs
+@@ -4,6 +4,7 @@ using BillSplitService.Api.Authentication;
+ using BillSplitService.Api.Responses;
+ using BillSplitService.Application.Features.Bills.AddBillMembers;
+ using BillSplitService.Application.Features.Bills.CalculateBill;
++using BillSplitService.Application.Features.Bills.ConfigureVietQrPayment;
+ using BillSplitService.Application.Features.Bills.CancelBill;
+ using BillSplitService.Application.Features.Bills.CreateBill;
+ using BillSplitService.Application.Features.Bills.GetBill;
+@@ -29,6 +30,7 @@ public sealed class BillsController(
+     AddBillMembersHandler addBillMembersHandler,
+     RemoveBillMemberHandler removeBillMemberHandler,
+     CalculateBillHandler calculateBillHandler,
++    ConfigureVietQrPaymentHandler configureVietQrPaymentHandler,
+     PublishBillHandler publishBillHandler,
+     ListBillsHandler listBillsHandler,
+     GetBillHandler getBillHandler,
+@@ -143,6 +145,29 @@ public sealed class BillsController(
+                 request.Allocations?.Select(item => new CalculateBillHandler.CustomAllocation(item.MemberId, item.Amount)).ToArray() ?? [], token),
+             cancellationToken);
+ 
++    /// <summary>
++    /// Configures the bank account that will receive VietQR payments for this bill.
++    /// </summary>
++    /// <remarks>
++    /// Only the bill owner can configure it, and only while the bill is Draft.
++    /// Each member will receive a VietQR containing their own remaining split amount.
++    /// </remarks>
++    [HttpPut("{billId:guid}/vietqr-payment")]
++    public Task<ActionResult<ApiResponse<ConfigureVietQrPaymentHandler.Response>>> ConfigureVietQrPaymentAsync(
++        Guid billId,
++        ConfigureVietQrPaymentRequest request,
++        CancellationToken cancellationToken) =>
++        HandleResultAsync(
++            token => configureVietQrPaymentHandler.HandleAsync(
++                User.GetRequiredMemberId(),
++                billId,
++                request.BankBin,
++                request.BankName,
++                request.AccountNumber,
++                request.AccountName,
++                token),
++            cancellationToken);
++
+     /// <summary>
+     /// Publishes a bill and starts payment tracking.
+     /// </summary>
+@@ -239,6 +264,17 @@ public sealed class BillsController(
+         [property: Description("Amount this member must pay.")]
+         decimal Amount);
+ 
++    /// <summary>Request body for configuring the VietQR payment destination.</summary>
++    public sealed record ConfigureVietQrPaymentRequest(
++        [property: Description("Six-digit bank BIN returned by GET /api/vietqr/banks.")]
++        [Required, RegularExpression("^[0-9]{6}$")] string BankBin,
++        [property: Description("Bank display name/short name selected by the owner.")]
++        [Required, MaxLength(150)] string BankName,
++        [property: Description("Destination bank account number or supported alias.")]
++        [Required, StringLength(19, MinimumLength = 3), RegularExpression("^[A-Za-z0-9]+$")] string AccountNumber,
++        [property: Description("Beneficiary name displayed next to the VietQR image.")]
++        [Required, MaxLength(100)] string AccountName);
++
+     /// <summary>Request body for cancelling a bill.</summary>
+     public sealed record CancelBillRequest(
+         [property: Description("Reason recorded in the audit log and returned to users.")]
+diff --git a/src/BillSplitService.Api/Controllers/VietQrController.cs b/src/BillSplitService.Api/Controllers/VietQrController.cs
+new file mode 100644
+index 0000000..c1fbdfc
+--- /dev/null
++++ b/src/BillSplitService.Api/Controllers/VietQrController.cs
+@@ -0,0 +1,21 @@
++using BillSplitService.Api.Authorization;
++using BillSplitService.Api.Responses;
++using BillSplitService.Application.Features.VietQr.ListBanks;
++using BillSplitService.Application.Models;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++
++namespace BillSplitService.Api.Controllers;
++
++[Authorize(Policy = AuthorizationConstants.AuthenticatedUserPolicy)]
++[Route("api/vietqr")]
++public sealed class VietQrController(ListVietQrBanksHandler listBanksHandler) : AbstractApiAsyncController
++{
++    /// <summary>
++    /// Returns the bank directory currently supported by VietQR.
++    /// </summary>
++    [HttpGet("banks")]
++    public Task<ActionResult<ApiResponse<IReadOnlyCollection<VietQrBankInfo>>>> ListBanksAsync(
++        CancellationToken cancellationToken) =>
++        HandleRequestAsync(token => listBanksHandler.HandleAsync(token), cancellationToken);
++}
+diff --git a/src/BillSplitService.Api/appsettings.json b/src/BillSplitService.Api/appsettings.json
+index 0d5f8a5..c0eee4f 100644
+--- a/src/BillSplitService.Api/appsettings.json
++++ b/src/BillSplitService.Api/appsettings.json
+@@ -16,6 +16,10 @@
+     }
+   },
+   "PublicBaseUrl": "https://localhost:7001",
++  "VietQr": {
++    "ImageBaseUrl": "https://img.vietqr.io/image",
++    "Template": "compact2"
++  },
+   "Authentication": {
+     "AccessToken": {
+       "Issuer": "BillSplitService",
+diff --git a/src/BillSplitService.Application/Abstractions/Services/IVietQrService.cs b/src/BillSplitService.Application/Abstractions/Services/IVietQrService.cs
+new file mode 100644
+index 0000000..ff59bb8
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Services/IVietQrService.cs
+@@ -0,0 +1,16 @@
++using BillSplitService.Application.Models;
++
++namespace BillSplitService.Application.Abstractions.Services;
++
++public interface IVietQrService
++{
++    string BuildPaymentQrImageUrl(
++        string bankBin,
++        string accountNumber,
++        string accountName,
++        decimal amount,
++        string transferContent);
++
++    Task<IReadOnlyCollection<VietQrBankInfo>> GetSupportedBanksAsync(
++        CancellationToken cancellationToken = default);
++}
+diff --git a/src/BillSplitService.Application/DependencyInjection.cs b/src/BillSplitService.Application/DependencyInjection.cs
+index a7dc7ab..d67768d 100644
+--- a/src/BillSplitService.Application/DependencyInjection.cs
++++ b/src/BillSplitService.Application/DependencyInjection.cs
+@@ -6,6 +6,7 @@ using BillSplitService.Application.Features.Authentication.GoogleLogin;
+ using BillSplitService.Application.Features.Authentication.DevLogin;
+ using BillSplitService.Application.Features.Bills.AddBillMembers;
+ using BillSplitService.Application.Features.Bills.CalculateBill;
++using BillSplitService.Application.Features.Bills.ConfigureVietQrPayment;
+ using BillSplitService.Application.Features.Bills.CancelBill;
+ using BillSplitService.Application.Features.Bills.CreateBill;
+ using BillSplitService.Application.Features.Bills.GetBill;
+@@ -23,6 +24,7 @@ using BillSplitService.Application.Features.Groups.RemoveGroupMember;
+ using BillSplitService.Application.Features.Payments.RecordManualPayment;
+ using BillSplitService.Application.Features.Administration.ChangeUserAccess;
+ using BillSplitService.Application.Features.Administration.ListUsers;
++using BillSplitService.Application.Features.VietQr.ListBanks;
+ using Microsoft.Extensions.DependencyInjection;
+ 
+ namespace BillSplitService.Application;
+@@ -49,6 +51,7 @@ public static class DependencyInjection
+         services.AddScoped<AddBillMembersHandler>();
+         services.AddScoped<RemoveBillMemberHandler>();
+         services.AddScoped<CalculateBillHandler>();
++        services.AddScoped<ConfigureVietQrPaymentHandler>();
+         services.AddScoped<PublishBillHandler>();
+         services.AddScoped<ListBillsHandler>();
+         services.AddScoped<GetBillHandler>();
+@@ -57,6 +60,7 @@ public static class DependencyInjection
+         services.AddScoped<RecordManualPaymentHandler>();
+         services.AddScoped<ListUsersHandler>();
+         services.AddScoped<ChangeUserAccessHandler>();
++        services.AddScoped<ListVietQrBanksHandler>();
+         return services;
+     }
+ }
+diff --git a/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs b/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs
+new file mode 100644
+index 0000000..10b7307
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs
+@@ -0,0 +1,77 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Features.Bills.ConfigureVietQrPayment;
++
++public sealed class ConfigureVietQrPaymentHandler(
++    IBillRepository billRepository,
++    IRepository<AuditLog> auditRepository,
++    IUnitOfWork unitOfWork,
++    IClock clock)
++{
++    public async Task<Result<Response>> HandleAsync(
++        Guid actorMemberId,
++        Guid billId,
++        string bankBin,
++        string bankName,
++        string accountNumber,
++        string accountName,
++        CancellationToken cancellationToken = default)
++    {
++        Bill? bill = await billRepository.GetWithSplitsByIdAsync(billId, cancellationToken);
++        if (bill is null)
++        {
++            return Result<Response>.Failure(ResultErrorType.NotFound, "BillNotFound", "Bill was not found.");
++        }
++
++        if (bill.CreatedByMemberId != actorMemberId)
++        {
++            return Result<Response>.Failure(ResultErrorType.Forbidden, "BillOwnerRequired", "Only the bill owner can configure the payment destination.");
++        }
++
++        if (!string.Equals(bill.Currency, "VND", StringComparison.OrdinalIgnoreCase))
++        {
++            return Result<Response>.Failure(ResultErrorType.Conflict, "VietQrRequiresVnd", "VietQR payment requests currently require a VND bill.");
++        }
++
++        try
++        {
++            bill.ConfigureVietQrPaymentDestination(bankBin, bankName, accountNumber, accountName);
++        }
++        catch (InvalidOperationException exception)
++        {
++            return Result<Response>.Failure(ResultErrorType.Conflict, "BillMustBeDraft", exception.Message);
++        }
++        catch (ArgumentException exception)
++        {
++            return Result<Response>.Failure(ResultErrorType.Validation, "InvalidVietQrPaymentDestination", exception.Message);
++        }
++
++        DateTimeOffset now = clock.UtcNow;
++        string accountNumber = bill.PaymentAccountNumber!;
++        string maskedAccountNumber = accountNumber.Length <= 4
++            ? "****"
++            : $"****{accountNumber[^4..]}";
++        await auditRepository.AddAsync(
++            new AuditLog(actorMemberId, "VietQrPaymentDestinationConfigured", nameof(Bill), bill.Id, now,
++                newValue: $"{bill.PaymentBankBin}:{maskedAccountNumber}"),
++            cancellationToken);
++        await unitOfWork.SaveChangesAsync(cancellationToken);
++
++        return Result<Response>.Success(new Response(
++            bill.Id,
++            bill.PaymentBankBin!,
++            bill.PaymentBankName!,
++            bill.PaymentAccountNumber!,
++            bill.PaymentAccountName!));
++    }
++
++    public sealed record Response(
++        Guid BillId,
++        string BankBin,
++        string BankName,
++        string AccountNumber,
++        string AccountName);
++}
+diff --git a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+index ef5abc0..45a244f 100644
+--- a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+@@ -1,9 +1,13 @@
+ using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Application.Models;
++using BillSplitService.Domain.Enums;
+ 
+ namespace BillSplitService.Application.Features.Bills.GetBill;
+ 
+-public sealed class GetBillHandler(IBillRepository billRepository)
++public sealed class GetBillHandler(
++    IBillRepository billRepository,
++    IVietQrService vietQrService)
+ {
+     public async Task<Result<Response>> HandleAsync(Guid actorMemberId, Guid billId, CancellationToken cancellationToken = default)
+     {
+@@ -16,26 +20,55 @@ public sealed class GetBillHandler(IBillRepository billRepository)
+         }
+ 
+         var visibleSplits = isOwner ? bill.Splits : [ownSplit!];
+-        var members = visibleSplits.Select(split => new MemberItem(
+-            split.MemberId,
+-            split.Member.FullName,
+-            split.EmailSnapshot,
+-            split.Amount,
+-            split.PaidAmount,
+-            split.RemainingAmount,
+-            split.Status.ToString(),
+-            split.PaidAtUtc,
+-            split.ReminderCount,
+-            split.Payments.Select(payment => new PaymentItem(
+-                payment.Id,
+-                payment.Amount,
+-                payment.Method,
+-                payment.PaidAtUtc,
+-                payment.Note)).ToArray())).ToArray();
++        var members = visibleSplits.Select(split =>
++        {
++            string? transferContent = null;
++            string? paymentQrImageUrl = null;
++            if (bill.Status is not BillStatus.Draft and not BillStatus.Cancelled &&
++                bill.HasVietQrPaymentDestination &&
++                string.Equals(bill.Currency, "VND", StringComparison.OrdinalIgnoreCase) &&
++                split.RemainingAmount > 0)
++            {
++                transferContent = $"SPLITLY {split.Id:N}";
++                paymentQrImageUrl = vietQrService.BuildPaymentQrImageUrl(
++                    bill.PaymentBankBin!,
++                    bill.PaymentAccountNumber!,
++                    bill.PaymentAccountName!,
++                    split.RemainingAmount,
++                    transferContent);
++            }
++
++            return new MemberItem(
++                split.MemberId,
++                split.Member.FullName,
++                split.EmailSnapshot,
++                split.Amount,
++                split.PaidAmount,
++                split.RemainingAmount,
++                split.Status.ToString(),
++                split.PaidAtUtc,
++                split.ReminderCount,
++                paymentQrImageUrl,
++                transferContent,
++                split.Payments.Select(payment => new PaymentItem(
++                    payment.Id,
++                    payment.Amount,
++                    payment.Method,
++                    payment.PaidAtUtc,
++                    payment.Note)).ToArray());
++        }).ToArray();
+ 
+         int paidMembers = bill.Splits.Count(split => split.RemainingAmount == 0);
+         int overdueMembers = bill.Splits.Count(split => split.Status.ToString() == "Overdue");
+         decimal completionPercentage = bill.TotalAmount == 0 ? 0 : decimal.Round(bill.PaidAmount / bill.TotalAmount * 100, 2);
++        PaymentDestinationItem? paymentDestination = bill.HasVietQrPaymentDestination
++            ? new PaymentDestinationItem(
++                bill.PaymentBankBin!,
++                bill.PaymentBankName!,
++                bill.PaymentAccountNumber!,
++                bill.PaymentAccountName!)
++            : null;
++
+         return Result<Response>.Success(new Response(
+             bill.Id,
+             bill.Title,
+@@ -52,10 +85,16 @@ public sealed class GetBillHandler(IBillRepository billRepository)
+             bill.Splits.Count - paidMembers,
+             overdueMembers,
+             completionPercentage,
++            paymentDestination,
+             members));
+     }
+ 
+     public sealed record PaymentItem(Guid PaymentId, decimal Amount, string Method, DateTimeOffset PaidAtUtc, string? Note);
++    public sealed record PaymentDestinationItem(
++        string BankBin,
++        string BankName,
++        string AccountNumber,
++        string AccountName);
+     public sealed record MemberItem(
+         Guid MemberId,
+         string Name,
+@@ -66,6 +105,8 @@ public sealed class GetBillHandler(IBillRepository billRepository)
+         string Status,
+         DateTimeOffset? PaidAtUtc,
+         int ReminderCount,
++        string? PaymentQrImageUrl,
++        string? TransferContent,
+         IReadOnlyCollection<PaymentItem> Payments);
+     public sealed record Response(
+         Guid BillId,
+@@ -83,5 +124,6 @@ public sealed class GetBillHandler(IBillRepository billRepository)
+         int UnpaidMemberCount,
+         int OverdueMemberCount,
+         decimal CompletionPercentage,
++        PaymentDestinationItem? PaymentDestination,
+         IReadOnlyCollection<MemberItem> Members);
+ }
+diff --git a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+index 8700298..b0aa3d4 100644
+--- a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+@@ -39,7 +39,7 @@ public sealed class PublishBillHandler(
+         foreach (BillSplit split in bill.Splits)
+         {
+             await emailJobRepository.AddAsync(
+-                new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(Bill), bill.Id, now),
++                new EmailJob(split.EmailSnapshot, EmailJobType.PaymentRequest, nameof(BillSplit), split.Id, now),
+                 cancellationToken);
+         }
+ 
+diff --git a/src/BillSplitService.Application/Features/Bills/SendBillReminders/SendBillRemindersHandler.cs b/src/BillSplitService.Application/Features/Bills/SendBillReminders/SendBillRemindersHandler.cs
+index 4d575bb..31878c8 100644
+--- a/src/BillSplitService.Application/Features/Bills/SendBillReminders/SendBillRemindersHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/SendBillReminders/SendBillRemindersHandler.cs
+@@ -42,7 +42,7 @@ public sealed class SendBillRemindersHandler(
+         foreach (var split in targets)
+         {
+             split.MarkReminderSent(now);
+-            await emailJobRepository.AddAsync(new EmailJob(split.EmailSnapshot, EmailJobType.PaymentReminder, nameof(Bill), bill.Id, now), cancellationToken);
++            await emailJobRepository.AddAsync(new EmailJob(split.EmailSnapshot, EmailJobType.PaymentReminder, nameof(BillSplit), split.Id, now), cancellationToken);
+         }
+ 
+         await auditRepository.AddAsync(new AuditLog(actorMemberId, "BillRemindersRequested", nameof(Bill), bill.Id, now, newValue: string.Join(',', targets.Select(split => split.MemberId))), cancellationToken);
+diff --git a/src/BillSplitService.Application/Features/VietQr/ListBanks/ListVietQrBanksHandler.cs b/src/BillSplitService.Application/Features/VietQr/ListBanks/ListVietQrBanksHandler.cs
+new file mode 100644
+index 0000000..080e151
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/VietQr/ListBanks/ListVietQrBanksHandler.cs
+@@ -0,0 +1,11 @@
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++
++namespace BillSplitService.Application.Features.VietQr.ListBanks;
++
++public sealed class ListVietQrBanksHandler(IVietQrService vietQrService)
++{
++    public Task<IReadOnlyCollection<VietQrBankInfo>> HandleAsync(
++        CancellationToken cancellationToken = default) =>
++        vietQrService.GetSupportedBanksAsync(cancellationToken);
++}
+diff --git a/src/BillSplitService.Application/Models/VietQrBankInfo.cs b/src/BillSplitService.Application/Models/VietQrBankInfo.cs
+new file mode 100644
+index 0000000..977271b
+--- /dev/null
++++ b/src/BillSplitService.Application/Models/VietQrBankInfo.cs
+@@ -0,0 +1,11 @@
++namespace BillSplitService.Application.Models;
++
++public sealed record VietQrBankInfo(
++    int Id,
++    string Name,
++    string Code,
++    string Bin,
++    string ShortName,
++    string? Logo,
++    bool TransferSupported,
++    bool LookupSupported);
+diff --git a/src/BillSplitService.Domain/Entities/Bill.cs b/src/BillSplitService.Domain/Entities/Bill.cs
+index 4493977..f906752 100644
+--- a/src/BillSplitService.Domain/Entities/Bill.cs
++++ b/src/BillSplitService.Domain/Entities/Bill.cs
+@@ -61,6 +61,15 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+     public Guid CreatedByMemberId { get; private set; }
+     public Guid? ExpenseGroupId { get; private set; }
+     public BillSplitMethod? SplitMethod { get; private set; }
++    public string? PaymentBankBin { get; private set; }
++    public string? PaymentBankName { get; private set; }
++    public string? PaymentAccountNumber { get; private set; }
++    public string? PaymentAccountName { get; private set; }
++    public bool HasVietQrPaymentDestination =>
++        !string.IsNullOrWhiteSpace(PaymentBankBin) &&
++        !string.IsNullOrWhiteSpace(PaymentBankName) &&
++        !string.IsNullOrWhiteSpace(PaymentAccountNumber) &&
++        !string.IsNullOrWhiteSpace(PaymentAccountName);
+ 
+     public Member CreatedByMember { get; private set; } = null!;
+     public ExpenseGroup? ExpenseGroup { get; private set; }
+@@ -142,6 +151,12 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+             throw new InvalidOperationException("A member cannot have more than one split on the same bill.");
+         }
+ 
++        if (string.Equals(Currency, "VND", StringComparison.OrdinalIgnoreCase) &&
++            items.Any(item => item.Amount != decimal.Truncate(item.Amount)))
++        {
++            throw new InvalidOperationException("VND split amounts cannot contain fractional units.");
++        }
++
+         var allocatedTotal = items.Sum(item => decimal.Round(item.Amount, 2, MidpointRounding.AwayFromZero));
+         if (allocatedTotal != TotalAmount)
+         {
+@@ -161,6 +176,49 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+         }
+     }
+ 
++    public void ConfigureVietQrPaymentDestination(
++        string bankBin,
++        string bankName,
++        string accountNumber,
++        string accountName)
++    {
++        EnsureDraft();
++        ArgumentException.ThrowIfNullOrWhiteSpace(bankBin);
++        ArgumentException.ThrowIfNullOrWhiteSpace(bankName);
++        ArgumentException.ThrowIfNullOrWhiteSpace(accountNumber);
++        ArgumentException.ThrowIfNullOrWhiteSpace(accountName);
++
++        string normalizedBin = bankBin.Trim();
++        if (normalizedBin.Length != 6 || normalizedBin.Any(character => !char.IsDigit(character)))
++        {
++            throw new ArgumentException("Bank BIN must contain exactly 6 digits.", nameof(bankBin));
++        }
++
++        string normalizedAccountNumber = accountNumber.Trim().Replace(" ", string.Empty);
++        if (normalizedAccountNumber.Length is < 3 or > 19 ||
++            normalizedAccountNumber.Any(character => !char.IsLetterOrDigit(character)))
++        {
++            throw new ArgumentException("Account number must contain 3 to 19 letters or digits.", nameof(accountNumber));
++        }
++
++        string normalizedBankName = bankName.Trim();
++        if (normalizedBankName.Length > 150)
++        {
++            throw new ArgumentException("Bank name cannot exceed 150 characters.", nameof(bankName));
++        }
++
++        string normalizedAccountName = accountName.Trim();
++        if (normalizedAccountName.Length > 100)
++        {
++            throw new ArgumentException("Account name cannot exceed 100 characters.", nameof(accountName));
++        }
++
++        PaymentBankBin = normalizedBin;
++        PaymentBankName = normalizedBankName;
++        PaymentAccountNumber = normalizedAccountNumber;
++        PaymentAccountName = normalizedAccountName;
++    }
++
+     public void Publish(DateTimeOffset publishedAtUtc)
+     {
+         if (Status != BillStatus.Draft || Splits.Count == 0)
+@@ -178,6 +236,21 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+             throw new InvalidOperationException("Every bill member requires an email snapshot before publishing.");
+         }
+ 
++        if (!string.Equals(Currency, "VND", StringComparison.OrdinalIgnoreCase))
++        {
++            throw new InvalidOperationException("VietQR payment requests currently require the bill currency to be VND.");
++        }
++
++        if (!HasVietQrPaymentDestination)
++        {
++            throw new InvalidOperationException("Configure the bill owner's VietQR payment destination before publishing.");
++        }
++
++        if (Splits.Any(split => split.Amount > 9_999_999_999_999m))
++        {
++            throw new InvalidOperationException("VietQR supports payment amounts of at most 13 digits.");
++        }
++
+         Status = BillStatus.Published;
+         PublishedAtUtc = publishedAtUtc;
+     }
+diff --git a/src/BillSplitService.Infrastructure/DependencyInjection.cs b/src/BillSplitService.Infrastructure/DependencyInjection.cs
+index 0586ae7..601b299 100644
+--- a/src/BillSplitService.Infrastructure/DependencyInjection.cs
++++ b/src/BillSplitService.Infrastructure/DependencyInjection.cs
+@@ -5,6 +5,7 @@ using BillSplitService.Infrastructure.Persistence.Repositories;
+ using BillSplitService.Infrastructure.Email;
+ using BillSplitService.Infrastructure.Services;
+ using BillSplitService.Infrastructure.Authentication;
++using BillSplitService.Infrastructure.VietQr;
+ using Microsoft.EntityFrameworkCore;
+ using Microsoft.Extensions.Configuration;
+ using Microsoft.Extensions.DependencyInjection;
+@@ -36,6 +37,11 @@ public static class DependencyInjection
+         services.AddScoped<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
+         services.AddScoped<IAccessTokenService, JweAccessTokenService>();
+         services.AddSingleton<IAdministratorBootstrapPolicy, AdministratorBootstrapPolicy>();
++        services.AddHttpClient<IVietQrService, VietQrService>(client =>
++        {
++            client.BaseAddress = new Uri("https://api.vietqr.io/");
++            client.Timeout = TimeSpan.FromSeconds(10);
++        });
+         services.AddHostedService<EmailJobWorker>();
+ 
+         return services;
+diff --git a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+index fee840c..10b473d 100644
+--- a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
++++ b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+@@ -1,5 +1,7 @@
++using System.Globalization;
+ using System.Net;
+ using System.Net.Mail;
++using BillSplitService.Application.Abstractions.Services;
+ using BillSplitService.Domain.Entities;
+ using BillSplitService.Domain.Enums;
+ using BillSplitService.Infrastructure.Persistence;
+@@ -14,6 +16,7 @@ namespace BillSplitService.Infrastructure.Email;
+ internal sealed class EmailJobWorker(
+     IServiceScopeFactory scopeFactory,
+     IConfiguration configuration,
++    IVietQrService vietQrService,
+     ILogger<EmailJobWorker> logger) : BackgroundService
+ {
+     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+@@ -63,25 +66,101 @@ internal sealed class EmailJobWorker(
+ 
+         try
+         {
+-            (string subject, string body) = await BuildMessageAsync(dbContext, job, cancellationToken);
+-            await SendAsync(job.Recipient, subject, body, cancellationToken);
++            EmailMessage content = await BuildMessageAsync(dbContext, job, cancellationToken);
++            await SendAsync(job.Recipient, content.Subject, content.Body, content.IsHtml, cancellationToken);
+             job.MarkSent(DateTimeOffset.UtcNow);
+         }
+         catch (Exception exception) when (exception is not OperationCanceledException)
+         {
+             job.MarkFailed(exception.GetType().Name, DateTimeOffset.UtcNow);
+-            logger.LogWarning("Email job {EmailJobId} failed with {FailureType}.", job.Id, exception.GetType().Name);
++            logger.LogWarning(exception, "Email job {EmailJobId} failed.", job.Id);
+         }
+ 
+         await dbContext.SaveChangesAsync(cancellationToken);
+     }
+ 
+-    private async Task<(string Subject, string Body)> BuildMessageAsync(
++    private async Task<EmailMessage> BuildMessageAsync(
+         BillSplitDbContext dbContext,
+         EmailJob job,
+         CancellationToken cancellationToken)
+     {
+         string baseUrl = configuration["PublicBaseUrl"]?.TrimEnd('/') ?? "https://localhost";
++
++        if (job.RelatedEntityType == nameof(BillSplit))
++        {
++            BillSplit? split = await dbContext.BillSplits
++                .AsNoTracking()
++                .Include(item => item.Bill)
++                .Include(item => item.Member)
++                .SingleOrDefaultAsync(item => item.Id == job.RelatedEntityId, cancellationToken);
++            if (split is null)
++            {
++                throw new InvalidOperationException("Related bill split was not found.");
++            }
++
++            Bill bill = split.Bill;
++            if (!bill.HasVietQrPaymentDestination)
++            {
++                throw new InvalidOperationException("The bill does not have a VietQR payment destination.");
++            }
++
++            decimal amount = job.Type == EmailJobType.PaymentReminder
++                ? split.RemainingAmount
++                : split.Amount;
++            if (amount <= 0)
++            {
++                throw new InvalidOperationException("The bill split no longer has an amount to collect.");
++            }
++
++            string transferContent = $"SPLITLY {split.Id:N}";
++            string qrImageUrl = vietQrService.BuildPaymentQrImageUrl(
++                bill.PaymentBankBin!,
++                bill.PaymentAccountNumber!,
++                bill.PaymentAccountName!,
++                amount,
++                transferContent);
++            string subject = job.Type == EmailJobType.PaymentReminder
++                ? $"Payment reminder: {bill.Title}"
++                : $"Payment request: {bill.Title}";
++
++            string safeBillTitle = WebUtility.HtmlEncode(bill.Title) ?? string.Empty;
++            string safeMemberName = WebUtility.HtmlEncode(split.Member.FullName) ?? string.Empty;
++            string safeBankName = WebUtility.HtmlEncode(bill.PaymentBankName) ?? string.Empty;
++            string safeAccountName = WebUtility.HtmlEncode(bill.PaymentAccountName) ?? string.Empty;
++            string safeAccountNumber = WebUtility.HtmlEncode(bill.PaymentAccountNumber) ?? string.Empty;
++            string safeTransferContent = WebUtility.HtmlEncode(transferContent) ?? string.Empty;
++            string safeQrUrl = WebUtility.HtmlEncode(qrImageUrl) ?? string.Empty;
++            string billUrl = $"{baseUrl}/bills/{bill.Id}";
++            string amountText = amount.ToString("N0", CultureInfo.GetCultureInfo("vi-VN"));
++
++            string body = $"""
++                <!doctype html>
++                <html>
++                <body style="font-family:Arial,sans-serif;color:#1f2937;line-height:1.5">
++                  <div style="max-width:620px;margin:0 auto;padding:24px">
++                    <h2 style="margin-bottom:8px">{safeBillTitle}</h2>
++                    <p>Hi {safeMemberName}, you need to pay <strong>{amountText} VND</strong>.</p>
++                    <p>Scan this VietQR with your banking app:</p>
++                    <p style="text-align:center;margin:24px 0">
++                      <img src="{safeQrUrl}" alt="VietQR payment code" width="360" style="max-width:100%;height:auto" />
++                    </p>
++                    <table style="border-collapse:collapse;width:100%;margin:16px 0">
++                      <tr><td style="padding:6px 0"><strong>Bank</strong></td><td>{safeBankName}</td></tr>
++                      <tr><td style="padding:6px 0"><strong>Account</strong></td><td>{safeAccountNumber}</td></tr>
++                      <tr><td style="padding:6px 0"><strong>Account name</strong></td><td>{safeAccountName}</td></tr>
++                      <tr><td style="padding:6px 0"><strong>Amount</strong></td><td>{amountText} VND</td></tr>
++                      <tr><td style="padding:6px 0"><strong>Transfer content</strong></td><td>{safeTransferContent}</td></tr>
++                    </table>
++                    <p>Please keep the transfer content unchanged so Splitly can match this payment when automatic reconciliation is enabled.</p>
++                    <p><a href="{WebUtility.HtmlEncode(billUrl)}">Open bill details</a></p>
++                  </div>
++                </body>
++                </html>
++                """;
++
++            return new EmailMessage(subject, body, true);
++        }
++
+         if (job.RelatedEntityType == nameof(Bill))
+         {
+             Bill? bill = await dbContext.Bills.AsNoTracking().SingleOrDefaultAsync(item => item.Id == job.RelatedEntityId, cancellationToken);
+@@ -90,7 +169,21 @@ internal sealed class EmailJobWorker(
+                 throw new InvalidOperationException("Related bill was not found.");
+             }
+ 
+-            return ($"Bill Split: {bill.Title}", $"You have an update for {bill.Title}. View it at {baseUrl}/bills/{bill.Id}.");
++            return job.Type switch
++            {
++                EmailJobType.BillInvitation => new EmailMessage(
++                    $"Bill invitation: {bill.Title}",
++                    $"You were added to {bill.Title}. View it at {baseUrl}/bills/{bill.Id}.",
++                    false),
++                EmailJobType.BillCancelled => new EmailMessage(
++                    $"Bill cancelled: {bill.Title}",
++                    $"The bill {bill.Title} was cancelled.",
++                    false),
++                _ => new EmailMessage(
++                    $"Bill Split: {bill.Title}",
++                    $"You have an update for {bill.Title}. View it at {baseUrl}/bills/{bill.Id}.",
++                    false)
++            };
+         }
+ 
+         if (job.RelatedEntityType == nameof(ExpenseGroup))
+@@ -101,7 +194,10 @@ internal sealed class EmailJobWorker(
+                 throw new InvalidOperationException("Related group was not found.");
+             }
+ 
+-            return ($"Invitation to {group.Name}", $"You were invited to {group.Name}. Sign in at {baseUrl}/login.");
++            return new EmailMessage(
++                $"Invitation to {group.Name}",
++                $"You were invited to {group.Name}. Sign in at {baseUrl}/login.",
++                false);
+         }
+ 
+         if (job.RelatedEntityType == nameof(Payment))
+@@ -116,13 +212,21 @@ internal sealed class EmailJobWorker(
+                 throw new InvalidOperationException("Related payment was not found.");
+             }
+ 
+-            return ("Payment confirmed", $"Payment {payment.Id} for {payment.Amount} was confirmed for {payment.BillSplit.Bill.Title}.");
++            return new EmailMessage(
++                "Payment confirmed",
++                $"Payment {payment.Id} for {payment.Amount} was confirmed for {payment.BillSplit.Bill.Title}.",
++                false);
+         }
+ 
+         throw new InvalidOperationException("Email job entity type is unsupported.");
+     }
+ 
+-    private async Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken)
++    private async Task SendAsync(
++        string recipient,
++        string subject,
++        string body,
++        bool isHtml,
++        CancellationToken cancellationToken)
+     {
+         string? host = configuration["Email:Smtp:Host"];
+         string? from = configuration["Email:From"];
+@@ -135,7 +239,12 @@ internal sealed class EmailJobWorker(
+         bool enableSsl = !bool.TryParse(configuration["Email:Smtp:EnableSsl"], out bool configuredSsl) || configuredSsl;
+         string? username = configuration["Email:Smtp:Username"];
+         string? password = configuration["Email:Smtp:Password"];
+-        using var message = new MailMessage(from, recipient) { Subject = subject, Body = body };
++        using var message = new MailMessage(from, recipient)
++        {
++            Subject = subject,
++            Body = body,
++            IsBodyHtml = isHtml
++        };
+         using var client = new SmtpClient(host, port)
+         {
+             EnableSsl = enableSsl,
+@@ -145,4 +254,6 @@ internal sealed class EmailJobWorker(
+         };
+         await client.SendMailAsync(message, cancellationToken);
+     }
++
++    private sealed record EmailMessage(string Subject, string Body, bool IsHtml);
+ }
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
+index d6666cb..74bbff0 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
+@@ -17,6 +17,11 @@ internal sealed class BillConfiguration : IEntityTypeConfiguration<Bill>
+         builder.Property(bill => bill.Status).HasConversion<string>().HasMaxLength(20);
+         builder.Property(bill => bill.SplitMethod).HasConversion<string>().HasMaxLength(20);
+         builder.Property(bill => bill.CancellationReason).HasMaxLength(500);
++        builder.Property(bill => bill.PaymentBankBin).HasMaxLength(6);
++        builder.Property(bill => bill.PaymentBankName).HasMaxLength(150);
++        builder.Property(bill => bill.PaymentAccountNumber).HasMaxLength(19);
++        builder.Property(bill => bill.PaymentAccountName).HasMaxLength(100);
++        builder.Ignore(bill => bill.HasVietQrPaymentDestination);
+         builder.Ignore(bill => bill.PaidAmount);
+         builder.Ignore(bill => bill.OutstandingAmount);
+         builder.Ignore(bill => bill.IsFullyPaid);
+diff --git a/src/BillSplitService.Infrastructure/Persistence/DatabaseSeeder.cs b/src/BillSplitService.Infrastructure/Persistence/DatabaseSeeder.cs
+index 3eb2514..a792cac 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/DatabaseSeeder.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/DatabaseSeeder.cs
+@@ -56,6 +56,11 @@ public static class DatabaseSeeder
+         }
+ 
+         bill.SetSplits(members.Skip(1).Select(member => (member.Id, 50000m)));
++        bill.ConfigureVietQrPaymentDestination(
++            "970415",
++            "VietinBank",
++            "113366668888",
++            "SYSTEM ADMINISTRATOR");
+         bill.Publish(SeededAtUtc);
+ 
+         var firstPaidSplit = bill.Splits.Single(split => split.MemberId == members[1].Id);
+@@ -101,14 +106,14 @@ public static class DatabaseSeeder
+             new EmailJob(
+                 members[3].Email,
+                 EmailJobType.PaymentReminder,
+-                nameof(Bill),
+-                bill.Id,
++                nameof(BillSplit),
++                bill.Splits.Single(split => split.MemberId == members[3].Id).Id,
+                 SeededAtUtc.AddMinutes(20)),
+             CreateFailedEmailJob(
+                 members[4].Email,
+                 EmailJobType.PaymentRequest,
+-                nameof(Bill),
+-                bill.Id,
++                nameof(BillSplit),
++                bill.Splits.Single(split => split.MemberId == members[4].Id).Id,
+                 SeededAtUtc.AddMinutes(25))
+         };
+ 
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/20260808082000_AddVietQrPaymentDestination.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/20260808082000_AddVietQrPaymentDestination.cs
+new file mode 100644
+index 0000000..66fde29
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Migrations/20260808082000_AddVietQrPaymentDestination.cs
+@@ -0,0 +1,51 @@
++using BillSplitService.Infrastructure.Persistence;
++using Microsoft.EntityFrameworkCore.Infrastructure;
++using Microsoft.EntityFrameworkCore.Migrations;
++
++#nullable disable
++
++namespace BillSplitService.Infrastructure.Persistence.Migrations;
++
++[DbContext(typeof(BillSplitDbContext))]
++[Migration("20260808082000_AddVietQrPaymentDestination")]
++public partial class AddVietQrPaymentDestination : Migration
++{
++    protected override void Up(MigrationBuilder migrationBuilder)
++    {
++        migrationBuilder.AddColumn<string>(
++            name: "PaymentAccountName",
++            table: "Bills",
++            type: "character varying(100)",
++            maxLength: 100,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "PaymentAccountNumber",
++            table: "Bills",
++            type: "character varying(19)",
++            maxLength: 19,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "PaymentBankBin",
++            table: "Bills",
++            type: "character varying(6)",
++            maxLength: 6,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "PaymentBankName",
++            table: "Bills",
++            type: "character varying(150)",
++            maxLength: 150,
++            nullable: true);
++    }
++
++    protected override void Down(MigrationBuilder migrationBuilder)
++    {
++        migrationBuilder.DropColumn(name: "PaymentAccountName", table: "Bills");
++        migrationBuilder.DropColumn(name: "PaymentAccountNumber", table: "Bills");
++        migrationBuilder.DropColumn(name: "PaymentBankBin", table: "Bills");
++        migrationBuilder.DropColumn(name: "PaymentBankName", table: "Bills");
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+index f965c5d..80cfe0b 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+@@ -111,6 +111,22 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<Guid?>("ExpenseGroupId")
+                         .HasColumnType("uuid");
+ 
++                    b.Property<string>("PaymentAccountName")
++                        .HasMaxLength(100)
++                        .HasColumnType("character varying(100)");
++
++                    b.Property<string>("PaymentAccountNumber")
++                        .HasMaxLength(19)
++                        .HasColumnType("character varying(19)");
++
++                    b.Property<string>("PaymentBankBin")
++                        .HasMaxLength(6)
++                        .HasColumnType("character varying(6)");
++
++                    b.Property<string>("PaymentBankName")
++                        .HasMaxLength(150)
++                        .HasColumnType("character varying(150)");
++
+                     b.Property<DateTimeOffset?>("PublishedAtUtc")
+                         .HasColumnType("timestamp with time zone");
+ 
+diff --git a/src/BillSplitService.Infrastructure/VietQr/VietQrService.cs b/src/BillSplitService.Infrastructure/VietQr/VietQrService.cs
+new file mode 100644
+index 0000000..0bf4277
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/VietQr/VietQrService.cs
+@@ -0,0 +1,91 @@
++using System.Net.Http.Json;
++using System.Text.Json.Serialization;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++using Microsoft.Extensions.Configuration;
++
++namespace BillSplitService.Infrastructure.VietQr;
++
++internal sealed class VietQrService(HttpClient httpClient, IConfiguration configuration) : IVietQrService
++{
++    private const string DefaultImageBaseUrl = "https://img.vietqr.io/image";
++
++    public string BuildPaymentQrImageUrl(
++        string bankBin,
++        string accountNumber,
++        string accountName,
++        decimal amount,
++        string transferContent)
++    {
++        if (amount <= 0 || amount != decimal.Truncate(amount))
++        {
++            throw new ArgumentOutOfRangeException(nameof(amount), "VietQR VND amount must be a positive whole number.");
++        }
++
++        string imageBaseUrl = configuration["VietQr:ImageBaseUrl"]?.TrimEnd('/') ?? DefaultImageBaseUrl;
++        string template = configuration["VietQr:Template"]?.Trim() ?? "compact2";
++        string normalizedAccountNumber = accountNumber.Trim().Replace(" ", string.Empty);
++        string normalizedContent = NormalizeTransferContent(transferContent);
++
++        return $"{imageBaseUrl}/{Uri.EscapeDataString(bankBin.Trim())}-{Uri.EscapeDataString(normalizedAccountNumber)}-{Uri.EscapeDataString(template)}.png" +
++               $"?amount={decimal.Truncate(amount):0}" +
++               $"&addInfo={Uri.EscapeDataString(normalizedContent)}" +
++               $"&accountName={Uri.EscapeDataString(accountName.Trim())}";
++    }
++
++    public async Task<IReadOnlyCollection<VietQrBankInfo>> GetSupportedBanksAsync(
++        CancellationToken cancellationToken = default)
++    {
++        BankListResponse? response = await httpClient.GetFromJsonAsync<BankListResponse>("v2/banks", cancellationToken);
++        if (response?.Code != "00" || response.Data is null)
++        {
++            throw new InvalidOperationException("VietQR bank directory returned an unsuccessful response.");
++        }
++
++        return response.Data
++            .Where(item => !string.IsNullOrWhiteSpace(item.Bin) && !string.IsNullOrWhiteSpace(item.Name))
++            .Select(item => new VietQrBankInfo(
++                item.Id,
++                item.Name!,
++                item.Code ?? string.Empty,
++                item.Bin!,
++                item.ShortName ?? item.Code ?? item.Name!,
++                item.Logo,
++                item.TransferSupported != 0,
++                item.LookupSupported != 0))
++            .OrderBy(item => item.ShortName)
++            .ToArray();
++    }
++
++    private static string NormalizeTransferContent(string value)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(value);
++        string normalized = new(value
++            .Trim()
++            .ToUpperInvariant()
++            .Where(character => char.IsLetterOrDigit(character) || character == ' ')
++            .ToArray());
++
++        if (normalized.Length > 50)
++        {
++            normalized = normalized[..50];
++        }
++
++        return normalized;
++    }
++
++    private sealed record BankListResponse(
++        [property: JsonPropertyName("code")] string? Code,
++        [property: JsonPropertyName("desc")] string? Description,
++        [property: JsonPropertyName("data")] IReadOnlyCollection<BankItem>? Data);
++
++    private sealed record BankItem(
++        [property: JsonPropertyName("id")] int Id,
++        [property: JsonPropertyName("name")] string? Name,
++        [property: JsonPropertyName("code")] string? Code,
++        [property: JsonPropertyName("bin")] string? Bin,
++        [property: JsonPropertyName("shortName")] string? ShortName,
++        [property: JsonPropertyName("logo")] string? Logo,
++        [property: JsonPropertyName("transferSupported")] int TransferSupported,
++        [property: JsonPropertyName("lookupSupported")] int LookupSupported);
++}
+diff --git a/tests/BillSplitService.UnitTests/BillPaymentStatusTests.cs b/tests/BillSplitService.UnitTests/BillPaymentStatusTests.cs
+index 4cd143d..054cc11 100644
+--- a/tests/BillSplitService.UnitTests/BillPaymentStatusTests.cs
++++ b/tests/BillSplitService.UnitTests/BillPaymentStatusTests.cs
+@@ -18,6 +18,7 @@ public sealed class BillPaymentStatusTests
+             (ownerId, 50_000m),
+             (secondMemberId, 50_000m)
+         ]);
++        bill.ConfigureVietQrPaymentDestination("970415", "VietinBank", "113366668888", "TEST OWNER");
+         bill.Activate();
+ 
+         foreach (var split in bill.Splits)
+@@ -32,4 +33,17 @@ public sealed class BillPaymentStatusTests
+         Assert.Equal(100_000m, bill.PaidAmount);
+         Assert.Equal(0m, bill.OutstandingAmount);
+     }
++    [Fact]
++    public void Activate_WhenVietQrDestinationIsMissing_Throws()
++    {
++        var ownerId = Guid.NewGuid();
++        var bill = new Bill("Shared bill", 100_000m, "VND", ownerId);
++        bill.AddMember(ownerId, "owner@example.com");
++        bill.SetSplits([(ownerId, 100_000m)]);
++
++        var exception = Assert.Throws<InvalidOperationException>(() => bill.Activate());
++
++        Assert.Contains("VietQR payment destination", exception.Message);
++    }
++
+ }

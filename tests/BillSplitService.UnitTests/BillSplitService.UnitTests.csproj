@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -21,6 +21,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\BillSplitService.Domain\BillSplitService.Domain.csproj" />
     <ProjectReference Include="..\..\src\BillSplitService.Application\BillSplitService.Application.csproj" />
+    <ProjectReference Include="..\..\src\BillSplitService.Infrastructure\BillSplitService.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

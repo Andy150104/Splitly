@@ -1,0 +1,553 @@
+diff --git a/src/BillSplitService.Domain/Entities/BillSplit.cs b/src/BillSplitService.Domain/Entities/BillSplit.cs
+index 5afc291..b942321 100644
+--- a/src/BillSplitService.Domain/Entities/BillSplit.cs
++++ b/src/BillSplitService.Domain/Entities/BillSplit.cs
+@@ -49,7 +49,7 @@ public sealed class BillSplit : BaseEntity
+         Status = BillSplitStatus.AwaitingPayment;
+     }
+ 
+-    internal void AssignPaymentCode(string paymentCode)
++    public void AssignPaymentCode(string paymentCode)
+     {
+         if (Status == BillSplitStatus.Paid || PaidAmount > 0)
+         {
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs
+deleted file mode 100644
+index f311b84..0000000
+--- a/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs
++++ /dev/null
+@@ -1,222 +0,0 @@
+-using BillSplitService.Infrastructure.Persistence;
+-using Microsoft.EntityFrameworkCore.Infrastructure;
+-using Microsoft.EntityFrameworkCore.Migrations;
+-
+-#nullable disable
+-
+-namespace BillSplitService.Infrastructure.Persistence.Migrations;
+-
+-[DbContext(typeof(BillSplitDbContext))]
+-[Migration("20260809043000_AddSePayBankHubAutoReconciliation")]
+-public partial class AddSePayBankHubAutoReconciliation : Migration
+-{
+-    protected override void Up(MigrationBuilder migrationBuilder)
+-    {
+-        migrationBuilder.AddColumn<Guid>(
+-            name: "ReceivingPaymentAccountId",
+-            table: "Bills",
+-            type: "uuid",
+-            nullable: true);
+-
+-        migrationBuilder.AddColumn<string>(
+-            name: "ReceivingProvider",
+-            table: "Bills",
+-            type: "character varying(30)",
+-            maxLength: 30,
+-            nullable: true);
+-
+-        migrationBuilder.AddColumn<string>(
+-            name: "ReceivingProviderBankAccountXid",
+-            table: "Bills",
+-            type: "character varying(100)",
+-            maxLength: 100,
+-            nullable: true);
+-
+-        migrationBuilder.AddColumn<string>(
+-            name: "PaymentCode",
+-            table: "BillSplits",
+-            type: "character varying(32)",
+-            maxLength: 32,
+-            nullable: true);
+-
+-        migrationBuilder.AddColumn<string>(
+-            name: "Provider",
+-            table: "Payments",
+-            type: "character varying(30)",
+-            maxLength: 30,
+-            nullable: true);
+-
+-        migrationBuilder.AddColumn<string>(
+-            name: "ExternalReference",
+-            table: "Payments",
+-            type: "character varying(200)",
+-            maxLength: 200,
+-            nullable: true);
+-
+-        migrationBuilder.CreateTable(
+-            name: "MemberPaymentConnections",
+-            columns: table => new
+-            {
+-                Id = table.Column<Guid>(type: "uuid", nullable: false),
+-                MemberId = table.Column<Guid>(type: "uuid", nullable: false),
+-                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                ProviderCompanyXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
+-                IsActive = table.Column<bool>(type: "boolean", nullable: false),
+-                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+-                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
+-            },
+-            constraints: table =>
+-            {
+-                table.PrimaryKey("PK_MemberPaymentConnections", x => x.Id);
+-                table.ForeignKey(
+-                    name: "FK_MemberPaymentConnections_Members_MemberId",
+-                    column: x => x.MemberId,
+-                    principalTable: "Members",
+-                    principalColumn: "Id",
+-                    onDelete: ReferentialAction.Restrict);
+-            });
+-
+-        migrationBuilder.CreateTable(
+-            name: "MemberPaymentAccounts",
+-            columns: table => new
+-            {
+-                Id = table.Column<Guid>(type: "uuid", nullable: false),
+-                MemberId = table.Column<Guid>(type: "uuid", nullable: false),
+-                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                ProviderBankAccountXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
+-                BankBin = table.Column<string>(type: "character varying(6)", maxLength: 6, nullable: false),
+-                BankCode = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                BankName = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
+-                AccountNumber = table.Column<string>(type: "character varying(50)", maxLength: 50, nullable: false),
+-                AccountName = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
+-                Status = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                IsDefault = table.Column<bool>(type: "boolean", nullable: false),
+-                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+-                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
+-            },
+-            constraints: table =>
+-            {
+-                table.PrimaryKey("PK_MemberPaymentAccounts", x => x.Id);
+-                table.ForeignKey(
+-                    name: "FK_MemberPaymentAccounts_Members_MemberId",
+-                    column: x => x.MemberId,
+-                    principalTable: "Members",
+-                    principalColumn: "Id",
+-                    onDelete: ReferentialAction.Restrict);
+-            });
+-
+-        migrationBuilder.CreateTable(
+-            name: "PaymentReconciliations",
+-            columns: table => new
+-            {
+-                Id = table.Column<Guid>(type: "uuid", nullable: false),
+-                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                ProviderTransactionId = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
+-                ProviderBankAccountXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
+-                AccountNumber = table.Column<string>(type: "character varying(50)", maxLength: 50, nullable: false),
+-                PaymentCode = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: true),
+-                TransferType = table.Column<string>(type: "character varying(20)", maxLength: 20, nullable: false),
+-                Amount = table.Column<decimal>(type: "numeric(18,2)", precision: 18, scale: 2, nullable: false),
+-                Content = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: false),
+-                ReferenceCode = table.Column<string>(type: "character varying(200)", maxLength: 200, nullable: true),
+-                TransactionAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+-                Status = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
+-                MatchedBillSplitId = table.Column<Guid>(type: "uuid", nullable: true),
+-                CreatedPaymentId = table.Column<Guid>(type: "uuid", nullable: true),
+-                FailureReason = table.Column<string>(type: "character varying(500)", maxLength: 500, nullable: true),
+-                ProcessedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+-                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+-                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
+-            },
+-            constraints: table =>
+-            {
+-                table.PrimaryKey("PK_PaymentReconciliations", x => x.Id);
+-            });
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_Bills_ReceivingPaymentAccountId",
+-            table: "Bills",
+-            column: "ReceivingPaymentAccountId");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_Bills_ReceivingProviderBankAccountXid",
+-            table: "Bills",
+-            column: "ReceivingProviderBankAccountXid");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_BillSplits_PaymentCode",
+-            table: "BillSplits",
+-            column: "PaymentCode",
+-            unique: true);
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_Payments_ExternalReference",
+-            table: "Payments",
+-            column: "ExternalReference",
+-            unique: true,
+-            filter: "\"ExternalReference\" IS NOT NULL");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_MemberPaymentConnections_MemberId_Provider",
+-            table: "MemberPaymentConnections",
+-            columns: new[] { "MemberId", "Provider" },
+-            unique: true);
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_MemberPaymentConnections_ProviderCompanyXid",
+-            table: "MemberPaymentConnections",
+-            column: "ProviderCompanyXid",
+-            unique: true);
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_MemberPaymentAccounts_MemberId_IsDefault",
+-            table: "MemberPaymentAccounts",
+-            columns: new[] { "MemberId", "IsDefault" });
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_MemberPaymentAccounts_MemberId_Provider_ProviderBankAccountXid",
+-            table: "MemberPaymentAccounts",
+-            columns: new[] { "MemberId", "Provider", "ProviderBankAccountXid" },
+-            unique: true);
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_MemberPaymentAccounts_ProviderBankAccountXid",
+-            table: "MemberPaymentAccounts",
+-            column: "ProviderBankAccountXid");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_PaymentReconciliations_MatchedBillSplitId",
+-            table: "PaymentReconciliations",
+-            column: "MatchedBillSplitId");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_PaymentReconciliations_PaymentCode",
+-            table: "PaymentReconciliations",
+-            column: "PaymentCode");
+-
+-        migrationBuilder.CreateIndex(
+-            name: "IX_PaymentReconciliations_Provider_ProviderTransactionId",
+-            table: "PaymentReconciliations",
+-            columns: new[] { "Provider", "ProviderTransactionId" },
+-            unique: true);
+-    }
+-
+-    protected override void Down(MigrationBuilder migrationBuilder)
+-    {
+-        migrationBuilder.DropTable(name: "MemberPaymentConnections");
+-        migrationBuilder.DropTable(name: "MemberPaymentAccounts");
+-        migrationBuilder.DropTable(name: "PaymentReconciliations");
+-
+-        migrationBuilder.DropIndex(name: "IX_Bills_ReceivingPaymentAccountId", table: "Bills");
+-        migrationBuilder.DropIndex(name: "IX_Bills_ReceivingProviderBankAccountXid", table: "Bills");
+-        migrationBuilder.DropIndex(name: "IX_BillSplits_PaymentCode", table: "BillSplits");
+-        migrationBuilder.DropIndex(name: "IX_Payments_ExternalReference", table: "Payments");
+-
+-        migrationBuilder.DropColumn(name: "ReceivingPaymentAccountId", table: "Bills");
+-        migrationBuilder.DropColumn(name: "ReceivingProvider", table: "Bills");
+-        migrationBuilder.DropColumn(name: "ReceivingProviderBankAccountXid", table: "Bills");
+-        migrationBuilder.DropColumn(name: "PaymentCode", table: "BillSplits");
+-        migrationBuilder.DropColumn(name: "Provider", table: "Payments");
+-        migrationBuilder.DropColumn(name: "ExternalReference", table: "Payments");
+-    }
+-}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+index 73aaedf..0b7388f 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+@@ -127,17 +127,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                         .HasMaxLength(150)
+                         .HasColumnType("character varying(150)");
+ 
+-                    b.Property<Guid?>("ReceivingPaymentAccountId")
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("ReceivingProvider")
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<string>("ReceivingProviderBankAccountXid")
+-                        .HasMaxLength(100)
+-                        .HasColumnType("character varying(100)");
+-
+                     b.Property<DateTimeOffset?>("PublishedAtUtc")
+                         .HasColumnType("timestamp with time zone");
+ 
+@@ -168,10 +157,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+ 
+                     b.HasIndex("ExpenseGroupId");
+ 
+-                    b.HasIndex("ReceivingPaymentAccountId");
+-
+-                    b.HasIndex("ReceivingProviderBankAccountXid");
+-
+                     b.ToTable("Bills", (string)null);
+                 });
+ 
+@@ -206,10 +191,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<DateTimeOffset?>("PaidAtUtc")
+                         .HasColumnType("timestamp with time zone");
+ 
+-                    b.Property<string>("PaymentCode")
+-                        .HasMaxLength(32)
+-                        .HasColumnType("character varying(32)");
+-
+                     b.Property<int>("ReminderCount")
+                         .HasColumnType("integer");
+ 
+@@ -222,9 +203,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+ 
+                     b.HasIndex("MemberId");
+ 
+-                    b.HasIndex("PaymentCode")
+-                        .IsUnique();
+-
+                     b.HasIndex("BillId", "MemberId")
+                         .IsUnique();
+ 
+@@ -402,202 +380,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.ToTable("Members", (string)null);
+                 });
+ 
+-            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentAccount", b =>
+-                {
+-                    b.Property<Guid>("Id")
+-                        .ValueGeneratedOnAdd()
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("AccountName")
+-                        .IsRequired()
+-                        .HasMaxLength(150)
+-                        .HasColumnType("character varying(150)");
+-
+-                    b.Property<string>("AccountNumber")
+-                        .IsRequired()
+-                        .HasMaxLength(50)
+-                        .HasColumnType("character varying(50)");
+-
+-                    b.Property<string>("BankBin")
+-                        .IsRequired()
+-                        .HasMaxLength(6)
+-                        .HasColumnType("character varying(6)");
+-
+-                    b.Property<string>("BankCode")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<string>("BankName")
+-                        .IsRequired()
+-                        .HasMaxLength(150)
+-                        .HasColumnType("character varying(150)");
+-
+-                    b.Property<DateTimeOffset>("CreatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.Property<bool>("IsDefault")
+-                        .HasColumnType("boolean");
+-
+-                    b.Property<Guid>("MemberId")
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("Provider")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<string>("ProviderBankAccountXid")
+-                        .IsRequired()
+-                        .HasMaxLength(100)
+-                        .HasColumnType("character varying(100)");
+-
+-                    b.Property<string>("Status")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.HasKey("Id");
+-
+-                    b.HasIndex("MemberId", "IsDefault");
+-
+-                    b.HasIndex("ProviderBankAccountXid");
+-
+-                    b.HasIndex("MemberId", "Provider", "ProviderBankAccountXid")
+-                        .IsUnique();
+-
+-                    b.ToTable("MemberPaymentAccounts", (string)null);
+-                });
+-
+-            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentConnection", b =>
+-                {
+-                    b.Property<Guid>("Id")
+-                        .ValueGeneratedOnAdd()
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<DateTimeOffset>("CreatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.Property<bool>("IsActive")
+-                        .HasColumnType("boolean");
+-
+-                    b.Property<Guid>("MemberId")
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("Provider")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<string>("ProviderCompanyXid")
+-                        .IsRequired()
+-                        .HasMaxLength(100)
+-                        .HasColumnType("character varying(100)");
+-
+-                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.HasKey("Id");
+-
+-                    b.HasIndex("ProviderCompanyXid")
+-                        .IsUnique();
+-
+-                    b.HasIndex("MemberId", "Provider")
+-                        .IsUnique();
+-
+-                    b.ToTable("MemberPaymentConnections", (string)null);
+-                });
+-
+-            modelBuilder.Entity("BillSplitService.Domain.Entities.PaymentReconciliation", b =>
+-                {
+-                    b.Property<Guid>("Id")
+-                        .ValueGeneratedOnAdd()
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("AccountNumber")
+-                        .IsRequired()
+-                        .HasMaxLength(50)
+-                        .HasColumnType("character varying(50)");
+-
+-                    b.Property<decimal>("Amount")
+-                        .HasPrecision(18, 2)
+-                        .HasColumnType("numeric(18,2)");
+-
+-                    b.Property<string>("Content")
+-                        .IsRequired()
+-                        .HasMaxLength(1000)
+-                        .HasColumnType("character varying(1000)");
+-
+-                    b.Property<DateTimeOffset>("CreatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.Property<Guid?>("CreatedPaymentId")
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("FailureReason")
+-                        .HasMaxLength(500)
+-                        .HasColumnType("character varying(500)");
+-
+-                    b.Property<Guid?>("MatchedBillSplitId")
+-                        .HasColumnType("uuid");
+-
+-                    b.Property<string>("PaymentCode")
+-                        .HasMaxLength(32)
+-                        .HasColumnType("character varying(32)");
+-
+-                    b.Property<DateTimeOffset?>("ProcessedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.Property<string>("Provider")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<string>("ProviderBankAccountXid")
+-                        .IsRequired()
+-                        .HasMaxLength(100)
+-                        .HasColumnType("character varying(100)");
+-
+-                    b.Property<string>("ProviderTransactionId")
+-                        .IsRequired()
+-                        .HasMaxLength(150)
+-                        .HasColumnType("character varying(150)");
+-
+-                    b.Property<string>("ReferenceCode")
+-                        .HasMaxLength(200)
+-                        .HasColumnType("character varying(200)");
+-
+-                    b.Property<string>("Status")
+-                        .IsRequired()
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+-                    b.Property<DateTimeOffset>("TransactionAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.Property<string>("TransferType")
+-                        .IsRequired()
+-                        .HasMaxLength(20)
+-                        .HasColumnType("character varying(20)");
+-
+-                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
+-                        .HasColumnType("timestamp with time zone");
+-
+-                    b.HasKey("Id");
+-
+-                    b.HasIndex("MatchedBillSplitId");
+-
+-                    b.HasIndex("PaymentCode");
+-
+-                    b.HasIndex("Provider", "ProviderTransactionId")
+-                        .IsUnique();
+-
+-                    b.ToTable("PaymentReconciliations", (string)null);
+-                });
+-
+             modelBuilder.Entity("BillSplitService.Domain.Entities.Payment", b =>
+                 {
+                     b.Property<Guid>("Id")
+@@ -614,10 +396,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<Guid?>("ConfirmedByMemberId")
+                         .HasColumnType("uuid");
+ 
+-                    b.Property<string>("ExternalReference")
+-                        .HasMaxLength(200)
+-                        .HasColumnType("character varying(200)");
+-
+                     b.Property<string>("Method")
+                         .IsRequired()
+                         .HasMaxLength(50)
+@@ -633,18 +411,10 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<Guid>("PaidByMemberId")
+                         .HasColumnType("uuid");
+ 
+-                    b.Property<string>("Provider")
+-                        .HasMaxLength(30)
+-                        .HasColumnType("character varying(30)");
+-
+                     b.HasKey("Id");
+ 
+                     b.HasIndex("BillSplitId");
+ 
+-                    b.HasIndex("ExternalReference")
+-                        .IsUnique()
+-                        .HasFilter("\"ExternalReference\" IS NOT NULL");
+-
+                     b.HasIndex("PaidByMemberId");
+ 
+                     b.ToTable("Payments", (string)null);
+@@ -759,24 +529,6 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Navigation("Member");
+                 });
+ 
+-            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentAccount", b =>
+-                {
+-                    b.HasOne("BillSplitService.Domain.Entities.Member", null)
+-                        .WithMany()
+-                        .HasForeignKey("MemberId")
+-                        .OnDelete(DeleteBehavior.Restrict)
+-                        .IsRequired();
+-                });
+-
+-            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentConnection", b =>
+-                {
+-                    b.HasOne("BillSplitService.Domain.Entities.Member", null)
+-                        .WithMany()
+-                        .HasForeignKey("MemberId")
+-                        .OnDelete(DeleteBehavior.Restrict)
+-                        .IsRequired();
+-                });
+-
+             modelBuilder.Entity("BillSplitService.Domain.Entities.Payment", b =>
+                 {
+                     b.HasOne("BillSplitService.Domain.Entities.BillSplit", "BillSplit")

@@ -17,6 +17,12 @@ internal sealed class BillConfiguration : IEntityTypeConfiguration<Bill>
         builder.Property(bill => bill.Status).HasConversion<string>().HasMaxLength(20);
         builder.Property(bill => bill.SplitMethod).HasConversion<string>().HasMaxLength(20);
         builder.Property(bill => bill.CancellationReason).HasMaxLength(500);
+        builder.Property(bill => bill.PaymentBankBin).HasMaxLength(6);
+        builder.Property(bill => bill.PaymentBankName).HasMaxLength(150);
+        builder.Property(bill => bill.PaymentAccountNumber).HasMaxLength(19);
+        builder.Property(bill => bill.PaymentAccountName).HasMaxLength(100);
+        builder.HasIndex(bill => bill.ReceivingPaymentAccountId);
+        builder.Ignore(bill => bill.HasVietQrPaymentDestination);
         builder.Ignore(bill => bill.PaidAmount);
         builder.Ignore(bill => bill.OutstandingAmount);
         builder.Ignore(bill => bill.IsFullyPaid);

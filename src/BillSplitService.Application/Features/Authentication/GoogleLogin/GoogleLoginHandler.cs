@@ -69,7 +69,7 @@ public sealed class GoogleLoginHandler(
             string.Empty,
             secureTokenService.Hash(refreshToken),
             now,
-            now.AddSeconds(15),
+            now.AddMinutes(15),
             now.AddDays(30));
         string accessToken = accessTokenService.Create(
             member.Id,

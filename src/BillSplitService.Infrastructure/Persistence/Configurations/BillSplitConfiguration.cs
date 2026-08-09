@@ -14,8 +14,10 @@ internal sealed class BillSplitConfiguration : IEntityTypeConfiguration<BillSpli
         builder.Property(split => split.PaidAmount).HasPrecision(18, 2);
         builder.Property(split => split.Status).HasConversion<string>().HasMaxLength(20);
         builder.Property(split => split.EmailSnapshot).HasMaxLength(320).IsRequired();
+        builder.Property(split => split.PaymentCode).HasMaxLength(32);
         builder.Ignore(split => split.RemainingAmount);
         builder.HasIndex(split => new { split.BillId, split.MemberId }).IsUnique();
+        builder.HasIndex(split => split.PaymentCode).IsUnique();
 
         builder
             .HasOne(split => split.Bill)

@@ -29,7 +29,7 @@ public sealed class RefreshSessionHandler(
         }
 
         string newRefreshToken = secureTokenService.GenerateToken();
-        DateTimeOffset newAccessTokenExpiresAtUtc = now.AddMinutes(30);
+        DateTimeOffset newAccessTokenExpiresAtUtc = now.AddMinutes(15);
         string newAccessToken = accessTokenService.Create(
             session.MemberId,
             session.Id,

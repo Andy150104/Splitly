@@ -1,0 +1,3061 @@
+diff --git a/docs/SEPAY_BANKHUB_INTEGRATION.md b/docs/SEPAY_BANKHUB_INTEGRATION.md
+new file mode 100644
+index 0000000..7a296c0
+--- /dev/null
++++ b/docs/SEPAY_BANKHUB_INTEGRATION.md
+@@ -0,0 +1,269 @@
++# Splitly + SePay Bank Hub
++
++This patch implements the backend flow for multi-user bank receiving accounts:
++
++```text
++Member connects own bank once
++        ↓
++SePay Bank Hub Hosted Link
++        ↓
++Splitly stores MemberPaymentAccount
++        ↓
++Owner publishes bill
++        ↓
++VietQR uses owner's default bank + split.PaymentCode
++        ↓
++Participant transfers directly to owner
++        ↓
++SePay Balance Change IPN
++        ↓
++Splitly RecordPayment()
++        ↓
++AwaitingPayment / PartiallyPaid → Paid
++```
++
++Money does **not** pass through a Splitly-owned bank account.
++
++## 1. Configuration
++
++The source defaults to Bank Hub Sandbox:
++
++```json
++"SePay": {
++  "BankHubBaseUrl": "https://bankhub-api-sandbox.sepay.vn",
++  "ClientId": "",
++  "ClientSecret": "",
++  "CompletionRedirectUri": "http://localhost:3000/settings/payment-accounts",
++  "IpnApiKey": ""
++}
++```
++
++Do not commit credentials. For local development:
++
++```powershell
++dotnet user-secrets set "SePay:ClientId" "YOUR_SANDBOX_CLIENT_ID" --project .\src\BillSplitService.Api
++dotnet user-secrets set "SePay:ClientSecret" "YOUR_SANDBOX_CLIENT_SECRET" --project .\src\BillSplitService.Api
++dotnet user-secrets set "SePay:IpnApiKey" "YOUR_SEPAY_IPN_API_KEY" --project .\src\BillSplitService.Api
++```
++
++Do not keep the SMTP App Password in `appsettings.json`. Move it to user-secrets (and rotate any credential that has already been committed or shared).
++
++## 2. Start bank connection
++
++Authenticated Splitly request:
++
++```http
++POST /api/payment-accounts/sepay/connect
++Authorization: Bearer <SPLITLY_ACCESS_TOKEN>
++```
++
++Backend actions:
++
++1. Create a SePay Bank Hub company once for the current Splitly member.
++2. Configure that company as Active, `transaction_amount = Unlimited`, and payment-code recognition using prefix `SL` plus exactly 8 numeric characters.
++3. Create a `LINK_BANK_ACCOUNT` link token.
++4. Return `hostedLinkUrl`.
++
++Example response:
++
++```json
++{
++  "success": true,
++  "data": {
++    "hostedLinkUrl": "https://...",
++    "expiresAtUtc": "2026-08-09T05:00:00Z"
++  }
++}
++```
++
++Open `hostedLinkUrl` with SePay Hosted Link / SDK.
++
++## 3. Sync the linked bank
++
++When Hosted Link reports `FINISHED_BANK_ACCOUNT_LINK`, call:
++
++```http
++POST /api/payment-accounts/sepay/sync
++Authorization: Bearer <SPLITLY_ACCESS_TOKEN>
++```
++
++The backend calls Bank Hub `GET /v1/bank-account?company_xid=...`, maps `brand_name` to the VietQR bank directory, and upserts `MemberPaymentAccount`.
++
++List accounts:
++
++```http
++GET /api/payment-accounts
++Authorization: Bearer <SPLITLY_ACCESS_TOKEN>
++```
++
++Choose another default account:
++
++```http
++PUT /api/payment-accounts/{paymentAccountId}/default
++Authorization: Bearer <SPLITLY_ACCESS_TOKEN>
++```
++
++## 4. Publish bill
++
++Existing endpoint:
++
++```http
++POST /api/bills/{billId}/publish
++Authorization: Bearer <SPLITLY_ACCESS_TOKEN>
++```
++
++Priority:
++
++1. Use the owner's default connected `MemberPaymentAccount` if available.
++2. Otherwise allow the existing manual VietQR destination as a fallback.
++3. If neither exists, return `PaymentAccountRequired`.
++
++For every BillSplit, publish assigns a unique code:
++
++```text
++SL########
++```
++
++Example:
++
++```text
++SL08319472
++```
++
++The email worker and `GET /api/bills/{id}` use this code as VietQR `addInfo`.
++
++## 5. Configure Balance Change IPN
++
++Configure SePay Bank Hub to call a public HTTPS endpoint:
++
++```text
++POST https://YOUR_PUBLIC_API/api/integrations/sepay/ipn
++```
++
++For local testing expose the API with ngrok/cloudflared. `localhost` cannot be reached by SePay.
++
++The patch verifies:
++
++```http
++Authorization: Apikey YOUR_SEPAY_IPN_API_KEY
++```
++
++Expected SePay payload fields:
++
++```json
++{
++  "gateway": "MBBank",
++  "transaction_date": "2026-08-09 10:30:00",
++  "account_number": "0123456789",
++  "bank_account_xid": "...",
++  "va": null,
++  "payment_code": "SL08319472",
++  "content": "SL08319472",
++  "transfer_type": "credit",
++  "amount": 100000,
++  "reference_code": "FT123456",
++  "accumulated": 0,
++  "transaction_id": "..."
++}
++```
++
++The API acknowledges a valid processed/ignored/review event with:
++
++```json
++{
++  "success": true
++}
++```
++
++## 6. Reconciliation rules
++
++The backend uses:
++
++```text
++payment_code
+++ bank_account_xid
+++ account_number
+++ amount
++```
++
++It does **not** match only by amount.
++
++Rules:
++
++- `debit` → ignored.
++- duplicate SePay `transaction_id` → ignored idempotently.
++- missing/unknown payment code → `RequiresReview`.
++- wrong receiving account → `RequiresReview`.
++- amount < remaining → records partial payment.
++- amount == remaining → records full payment and marks split Paid.
++- amount > remaining → `RequiresReview`; it does not corrupt the bill totals.
++
++Every incoming event is written to `PaymentReconciliations` for audit/debugging.
++
++## 7. Database changes
++
++New tables:
++
++```text
++MemberPaymentConnections
++MemberPaymentAccounts
++PaymentReconciliations
++```
++
++New important fields:
++
++```text
++Bill:
++  ReceivingPaymentAccountId
++  ReceivingProvider
++  ReceivingProviderBankAccountXid
++
++BillSplit:
++  PaymentCode
++
++Payment:
++  Provider
++  ExternalReference
++```
++
++`Payment.ExternalReference` and SePay transaction IDs are unique to prevent duplicate payments.
++
++## 8. Frontend flow
++
++```text
++No account
++  ↓
++POST /api/payment-accounts/sepay/connect
++  ↓
++open hostedLinkUrl
++  ↓
++FINISHED_BANK_ACCOUNT_LINK
++  ↓
++POST /api/payment-accounts/sepay/sync
++  ↓
++GET /api/payment-accounts
++  ↓
++show "Connected / automatic confirmation"
++```
++
++For bill detail, poll every 5-10 seconds for MVP or later use SignalR. The IPN changes the DB server-side, so an already-open browser needs a refetch to show `Paid`.
++
++## 9. Important production check
++
++Before production, confirm with SePay that your merchant contract supports the intended mapping:
++
++```text
++1 Splitly Member → 1 SePay Bank Hub Company
++```
++
++Also confirm company/transaction quotas and IPN credentials for your merchant account.
++
++## Official references
++
++- Bank Hub API auth: https://developer.sepay.vn/en/bankhub/api/tong-quan-api
++- Access token: https://developer.sepay.vn/en/bankhub/api/tao-token
++- Create Company: https://developer.sepay.vn/vi/bankhub/api/cong-ty/tao-cong-ty
++- Edit Company: https://developer.sepay.vn/vi/bankhub/api/cong-ty/chinh-sua-cong-ty
++- Create Link Token: https://developer.sepay.vn/vi/bankhub/api/link-token/tao-link-token
++- Bank Account list: https://developer.sepay.vn/en/bankhub/api/tai-khoan-ngan-hang/danh-sach-tai-khoan
++- Balance Change IPN: https://developer.sepay.vn/en/bankhub/thong-bao-bien-dong-so-du
+diff --git a/src/BillSplitService.Api/Controllers/PaymentAccountsController.cs b/src/BillSplitService.Api/Controllers/PaymentAccountsController.cs
+new file mode 100644
+index 0000000..8cd5c6a
+--- /dev/null
++++ b/src/BillSplitService.Api/Controllers/PaymentAccountsController.cs
+@@ -0,0 +1,64 @@
++using BillSplitService.Api.Authentication;
++using BillSplitService.Api.Authorization;
++using BillSplitService.Api.Responses;
++using BillSplitService.Application.Features.PaymentAccounts.ConnectSePay;
++using BillSplitService.Application.Features.PaymentAccounts.ListPaymentAccounts;
++using BillSplitService.Application.Features.PaymentAccounts.SetDefaultPaymentAccount;
++using BillSplitService.Application.Features.PaymentAccounts.SyncSePayAccounts;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++
++namespace BillSplitService.Api.Controllers;
++
++[Authorize(Policy = AuthorizationConstants.AuthenticatedUserPolicy)]
++[Route("api/payment-accounts")]
++public sealed class PaymentAccountsController(
++    ConnectSePayHandler connectSePayHandler,
++    SyncSePayAccountsHandler syncSePayAccountsHandler,
++    ListPaymentAccountsHandler listPaymentAccountsHandler,
++    SetDefaultPaymentAccountHandler setDefaultPaymentAccountHandler) : AbstractApiAsyncController
++{
++    /// <summary>
++    /// Starts a SePay Bank Hub Hosted Link flow for the authenticated member.
++    /// </summary>
++    [HttpPost("sepay/connect")]
++    public Task<ActionResult<ApiResponse<ConnectSePayHandler.Response>>> ConnectSePayAsync(
++        CancellationToken cancellationToken) =>
++        HandleResultAsync(
++            token => connectSePayHandler.HandleAsync(User.GetRequiredMemberId(), token),
++            cancellationToken);
++
++    /// <summary>
++    /// Synchronizes SePay Bank Hub accounts after FINISHED_BANK_ACCOUNT_LINK.
++    /// </summary>
++    [HttpPost("sepay/sync")]
++    public Task<ActionResult<ApiResponse<SyncSePayAccountsHandler.Response>>> SyncSePayAsync(
++        CancellationToken cancellationToken) =>
++        HandleResultAsync(
++            token => syncSePayAccountsHandler.HandleAsync(User.GetRequiredMemberId(), token),
++            cancellationToken);
++
++    /// <summary>
++    /// Lists bank accounts connected by the authenticated member.
++    /// </summary>
++    [HttpGet]
++    public Task<ActionResult<ApiResponse<IReadOnlyCollection<ListPaymentAccountsHandler.Item>>>> ListAsync(
++        CancellationToken cancellationToken) =>
++        HandleResultAsync(
++            token => listPaymentAccountsHandler.HandleAsync(User.GetRequiredMemberId(), token),
++            cancellationToken);
++
++    /// <summary>
++    /// Makes one connected bank account the default receiving account for future bills.
++    /// </summary>
++    [HttpPut("{paymentAccountId:guid}/default")]
++    public Task<ActionResult<ApiResponse<bool>>> SetDefaultAsync(
++        Guid paymentAccountId,
++        CancellationToken cancellationToken) =>
++        HandleResultAsync(
++            token => setDefaultPaymentAccountHandler.HandleAsync(
++                User.GetRequiredMemberId(),
++                paymentAccountId,
++                token),
++            cancellationToken);
++}
+diff --git a/src/BillSplitService.Api/Controllers/SePayIntegrationController.cs b/src/BillSplitService.Api/Controllers/SePayIntegrationController.cs
+new file mode 100644
+index 0000000..7eeec2f
+--- /dev/null
++++ b/src/BillSplitService.Api/Controllers/SePayIntegrationController.cs
+@@ -0,0 +1,74 @@
++using System.Text.Json.Serialization;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Features.Payments.ReconcileSePayTransaction;
++using BillSplitService.Application.Models;
++using Microsoft.AspNetCore.Authorization;
++using Microsoft.AspNetCore.Mvc;
++
++namespace BillSplitService.Api.Controllers;
++
++[AllowAnonymous]
++[Route("api/integrations/sepay")]
++public sealed class SePayIntegrationController(
++    ISePayIpnAuthenticator ipnAuthenticator,
++    ReconcileSePayTransactionHandler reconcileHandler) : AbstractApiAsyncController
++{
++    /// <summary>
++    /// Receives SePay Bank Hub balance-change IPN notifications.
++    /// </summary>
++    /// <remarks>
++    /// SePay calls this endpoint server-to-server. Authentication uses the
++    /// Authorization: Apikey {IPN_API_KEY} header configured for the merchant.
++    /// </remarks>
++    [HttpPost("ipn")]
++    public async Task<IActionResult> ReceiveIpnAsync(
++        SePayBalanceIpnRequest request,
++        CancellationToken cancellationToken)
++    {
++        if (!ipnAuthenticator.IsValid(Request.Headers.Authorization.ToString()))
++        {
++            return Unauthorized();
++        }
++
++        var result = await reconcileHandler.HandleAsync(
++            new SePayBalanceNotification(
++                request.Gateway,
++                request.TransactionDate,
++                request.AccountNumber,
++                request.BankAccountXid,
++                request.PaymentCode,
++                request.Content,
++                request.TransferType,
++                request.Amount,
++                request.ReferenceCode,
++                request.TransactionId),
++            cancellationToken);
++
++        if (!result.IsSuccess)
++        {
++            return BadRequest(new
++            {
++                success = false,
++                code = result.ErrorCode,
++                message = result.ErrorMessage
++            });
++        }
++
++        // SePay Bank Hub expects an application/json body containing success=true.
++        return Ok(new { success = true });
++    }
++
++    public sealed record SePayBalanceIpnRequest(
++        [property: JsonPropertyName("gateway")] string Gateway,
++        [property: JsonPropertyName("transaction_date")] string TransactionDate,
++        [property: JsonPropertyName("account_number")] string AccountNumber,
++        [property: JsonPropertyName("bank_account_xid")] string BankAccountXid,
++        [property: JsonPropertyName("va")] string? VirtualAccount,
++        [property: JsonPropertyName("payment_code")] string? PaymentCode,
++        [property: JsonPropertyName("content")] string Content,
++        [property: JsonPropertyName("transfer_type")] string TransferType,
++        [property: JsonPropertyName("amount")] decimal Amount,
++        [property: JsonPropertyName("reference_code")] string? ReferenceCode,
++        [property: JsonPropertyName("accumulated")] decimal Accumulated,
++        [property: JsonPropertyName("transaction_id")] string TransactionId);
++}
+diff --git a/src/BillSplitService.Api/appsettings.json b/src/BillSplitService.Api/appsettings.json
+index f9de77d..ab04059 100644
+--- a/src/BillSplitService.Api/appsettings.json
++++ b/src/BillSplitService.Api/appsettings.json
+@@ -40,5 +40,12 @@
+       "Microsoft.EntityFrameworkCore.Database.Command": "Information"
+     }
+   },
+-  "AllowedHosts": "*"
++  "AllowedHosts": "*",
++  "SePay": {
++    "BankHubBaseUrl": "https://bankhub-api-sandbox.sepay.vn",
++    "ClientId": "",
++    "ClientSecret": "",
++    "CompletionRedirectUri": "http://localhost:3000/settings/payment-accounts",
++    "IpnApiKey": ""
++  }
+ }
+diff --git a/src/BillSplitService.Application/Abstractions/Persistence/IBillRepository.cs b/src/BillSplitService.Application/Abstractions/Persistence/IBillRepository.cs
+index 6ac2316..1a3c529 100644
+--- a/src/BillSplitService.Application/Abstractions/Persistence/IBillRepository.cs
++++ b/src/BillSplitService.Application/Abstractions/Persistence/IBillRepository.cs
+@@ -11,6 +11,15 @@ public interface IBillRepository : IRepository<Bill>
+ 
+     Task<Bill?> GetDetailsAsync(Guid id, CancellationToken cancellationToken = default);
+ 
++
++    Task<Bill?> GetByPaymentCodeAsync(
++        string paymentCode,
++        CancellationToken cancellationToken = default);
++
++    Task<bool> PaymentCodeExistsAsync(
++        string paymentCode,
++        CancellationToken cancellationToken = default);
++
+     Task<PagedResult<Bill>> ListOwnedAsync(
+         Guid ownerMemberId,
+         PageRequest pageRequest,
+diff --git a/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentAccountRepository.cs b/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentAccountRepository.cs
+new file mode 100644
+index 0000000..0965d71
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentAccountRepository.cs
+@@ -0,0 +1,28 @@
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Abstractions.Persistence;
++
++public interface IMemberPaymentAccountRepository : IRepository<MemberPaymentAccount>
++{
++    Task<IReadOnlyCollection<MemberPaymentAccount>> ListByMemberIdAsync(
++        Guid memberId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default);
++
++    Task<MemberPaymentAccount?> GetByProviderAccountXidAsync(
++        Guid memberId,
++        string provider,
++        string providerBankAccountXid,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default);
++
++    Task<MemberPaymentAccount?> GetDefaultConnectedAsync(
++        Guid memberId,
++        CancellationToken cancellationToken = default);
++
++    Task<MemberPaymentAccount?> GetOwnedByIdAsync(
++        Guid memberId,
++        Guid paymentAccountId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default);
++}
+diff --git a/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentConnectionRepository.cs b/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentConnectionRepository.cs
+new file mode 100644
+index 0000000..8ae2c06
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Persistence/IMemberPaymentConnectionRepository.cs
+@@ -0,0 +1,11 @@
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Abstractions.Persistence;
++
++public interface IMemberPaymentConnectionRepository : IRepository<MemberPaymentConnection>
++{
++    Task<MemberPaymentConnection?> GetByMemberIdAsync(
++        Guid memberId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default);
++}
+diff --git a/src/BillSplitService.Application/Abstractions/Persistence/IPaymentReconciliationRepository.cs b/src/BillSplitService.Application/Abstractions/Persistence/IPaymentReconciliationRepository.cs
+new file mode 100644
+index 0000000..1237aa7
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Persistence/IPaymentReconciliationRepository.cs
+@@ -0,0 +1,11 @@
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Abstractions.Persistence;
++
++public interface IPaymentReconciliationRepository : IRepository<PaymentReconciliation>
++{
++    Task<bool> ExistsByProviderTransactionIdAsync(
++        string provider,
++        string providerTransactionId,
++        CancellationToken cancellationToken = default);
++}
+diff --git a/src/BillSplitService.Application/Abstractions/Services/IPaymentCodeGenerator.cs b/src/BillSplitService.Application/Abstractions/Services/IPaymentCodeGenerator.cs
+new file mode 100644
+index 0000000..b822838
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Services/IPaymentCodeGenerator.cs
+@@ -0,0 +1,6 @@
++namespace BillSplitService.Application.Abstractions.Services;
++
++public interface IPaymentCodeGenerator
++{
++    string Generate();
++}
+diff --git a/src/BillSplitService.Application/Abstractions/Services/ISePayBankHubService.cs b/src/BillSplitService.Application/Abstractions/Services/ISePayBankHubService.cs
+new file mode 100644
+index 0000000..750ccf0
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Services/ISePayBankHubService.cs
+@@ -0,0 +1,35 @@
++namespace BillSplitService.Application.Abstractions.Services;
++
++public interface ISePayBankHubService
++{
++    Task<string> CreateCompanyAsync(
++        string fullName,
++        CancellationToken cancellationToken = default);
++
++    Task ConfigureCompanyForPaymentsAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default);
++
++    Task<SePayHostedLink> CreateBankLinkAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default);
++
++    Task<IReadOnlyCollection<SePayBankAccountInfo>> ListBankAccountsAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default);
++}
++
++public sealed record SePayHostedLink(
++    string Xid,
++    string HostedLinkUrl,
++    string LinkToken,
++    DateTimeOffset? ExpiresAtUtc);
++
++public sealed record SePayBankAccountInfo(
++    string Xid,
++    string CompanyXid,
++    string BrandName,
++    string AccountHolderName,
++    string AccountNumber,
++    string AccountType,
++    bool IsActive);
+diff --git a/src/BillSplitService.Application/Abstractions/Services/ISePayIpnAuthenticator.cs b/src/BillSplitService.Application/Abstractions/Services/ISePayIpnAuthenticator.cs
+new file mode 100644
+index 0000000..b269628
+--- /dev/null
++++ b/src/BillSplitService.Application/Abstractions/Services/ISePayIpnAuthenticator.cs
+@@ -0,0 +1,6 @@
++namespace BillSplitService.Application.Abstractions.Services;
++
++public interface ISePayIpnAuthenticator
++{
++    bool IsValid(string? authorizationHeader);
++}
+diff --git a/src/BillSplitService.Application/DependencyInjection.cs b/src/BillSplitService.Application/DependencyInjection.cs
+index 2d4a1c4..afb96f5 100644
+--- a/src/BillSplitService.Application/DependencyInjection.cs
++++ b/src/BillSplitService.Application/DependencyInjection.cs
+@@ -22,6 +22,11 @@ using BillSplitService.Application.Features.Groups.GetGroup;
+ using BillSplitService.Application.Features.Groups.ListGroups;
+ using BillSplitService.Application.Features.Groups.RemoveGroupMember;
+ using BillSplitService.Application.Features.Payments.RecordManualPayment;
++using BillSplitService.Application.Features.PaymentAccounts.ConnectSePay;
++using BillSplitService.Application.Features.PaymentAccounts.ListPaymentAccounts;
++using BillSplitService.Application.Features.PaymentAccounts.SetDefaultPaymentAccount;
++using BillSplitService.Application.Features.PaymentAccounts.SyncSePayAccounts;
++using BillSplitService.Application.Features.Payments.ReconcileSePayTransaction;
+ using BillSplitService.Application.Features.Administration.ChangeUserAccess;
+ using BillSplitService.Application.Features.Administration.ListUsers;
+ using BillSplitService.Application.Features.VietQr.ListBanks;
+@@ -36,6 +41,7 @@ public static class DependencyInjection
+         services.AddScoped<IBillSplitCalculator, EqualBillSplitCalculator>();
+         services.AddSingleton<IClock, SystemClock>();
+         services.AddSingleton<ISecureTokenService, SecureTokenService>();
++        services.AddSingleton<IPaymentCodeGenerator, PaymentCodeGenerator>();
+         services.AddScoped<GoogleLoginHandler>();
+         services.AddScoped<DevLoginHandler>();
+         services.AddScoped<RefreshSessionHandler>();
+@@ -58,6 +64,11 @@ public static class DependencyInjection
+         services.AddScoped<CancelBillHandler>();
+         services.AddScoped<SendBillRemindersHandler>();
+         services.AddScoped<RecordManualPaymentHandler>();
++        services.AddScoped<ConnectSePayHandler>();
++        services.AddScoped<SyncSePayAccountsHandler>();
++        services.AddScoped<ListPaymentAccountsHandler>();
++        services.AddScoped<SetDefaultPaymentAccountHandler>();
++        services.AddScoped<ReconcileSePayTransactionHandler>();
+         services.AddScoped<ListUsersHandler>();
+         services.AddScoped<ChangeUserAccessHandler>();
+         services.AddScoped<ListVietQrBanksHandler>();
+diff --git a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+index 9470e33..9d0ebae 100644
+--- a/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/GetBill/GetBillHandler.cs
+@@ -29,7 +29,7 @@ public sealed class GetBillHandler(
+                 string.Equals(bill.Currency, "VND", StringComparison.OrdinalIgnoreCase) &&
+                 split.RemainingAmount > 0)
+             {
+-                transferContent = $"SPLITLY {split.Id:N}";
++                transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
+                 paymentQrImageUrl = vietQrService.BuildPaymentQrImageUrl(
+                     bill.PaymentBankBin!,
+                     bill.PaymentAccountNumber!,
+@@ -66,7 +66,10 @@ public sealed class GetBillHandler(
+                 bill.PaymentBankBin!,
+                 bill.PaymentBankName!,
+                 bill.PaymentAccountNumber!,
+-                bill.PaymentAccountName!)
++                bill.PaymentAccountName!,
++                bill.ReceivingPaymentAccountId,
++                bill.ReceivingProvider,
++                !string.IsNullOrWhiteSpace(bill.ReceivingProviderBankAccountXid))
+             : null;
+ 
+         return Result<Response>.Success(new Response(
+@@ -94,7 +97,10 @@ public sealed class GetBillHandler(
+         string BankBin,
+         string BankName,
+         string AccountNumber,
+-        string AccountName);
++        string AccountName,
++        Guid? PaymentAccountId,
++        string? Provider,
++        bool AutomaticReconciliationEnabled);
+     public sealed record MemberItem(
+         Guid MemberId,
+         string Name,
+diff --git a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+index 2cbdaff..b0dc511 100644
+--- a/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/PublishBill/PublishBillHandler.cs
+@@ -8,6 +8,8 @@ namespace BillSplitService.Application.Features.Bills.PublishBill;
+ 
+ public sealed class PublishBillHandler(
+     IBillRepository billRepository,
++    IMemberPaymentAccountRepository paymentAccountRepository,
++    IPaymentCodeGenerator paymentCodeGenerator,
+     IRepository<EmailJob> emailJobRepository,
+     IRepository<AuditLog> auditRepository,
+     IUnitOfWork unitOfWork,
+@@ -26,6 +28,36 @@ public sealed class PublishBillHandler(
+             return Result<Response>.Failure(ResultErrorType.Forbidden, "BillOwnerRequired", "Only the bill owner can publish it.");
+         }
+ 
++        MemberPaymentAccount? connectedAccount =
++            await paymentAccountRepository.GetDefaultConnectedAsync(actorMemberId, cancellationToken);
++        if (connectedAccount is not null)
++        {
++            bill.ConfigureConnectedPaymentDestination(
++                connectedAccount.Id,
++                connectedAccount.Provider,
++                connectedAccount.ProviderBankAccountXid,
++                connectedAccount.BankBin,
++                connectedAccount.BankName,
++                connectedAccount.AccountNumber,
++                connectedAccount.AccountName);
++        }
++        else if (!bill.HasVietQrPaymentDestination)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "PaymentAccountRequired",
++                "Connect a receiving bank account or configure a manual VietQR account before publishing this bill.");
++        }
++
++        foreach (BillSplit split in bill.Splits)
++        {
++            if (string.IsNullOrWhiteSpace(split.PaymentCode))
++            {
++                split.AssignPaymentCode(
++                    await GenerateUniquePaymentCodeAsync(bill, cancellationToken));
++            }
++        }
++
+         DateTimeOffset now = clock.UtcNow;
+         try
+         {
+@@ -48,5 +80,24 @@ public sealed class PublishBillHandler(
+         return Result<Response>.Success(new Response(bill.Id, bill.Status.ToString(), bill.PublishedAtUtc, bill.Splits.Count));
+     }
+ 
++    private async Task<string> GenerateUniquePaymentCodeAsync(
++        Bill bill,
++        CancellationToken cancellationToken)
++    {
++        for (int attempt = 0; attempt < 20; attempt++)
++        {
++            string candidate = paymentCodeGenerator.Generate();
++            bool usedByCurrentBill = bill.Splits.Any(split =>
++                string.Equals(split.PaymentCode, candidate, StringComparison.OrdinalIgnoreCase));
++            if (!usedByCurrentBill &&
++                !await billRepository.PaymentCodeExistsAsync(candidate, cancellationToken))
++            {
++                return candidate;
++            }
++        }
++
++        throw new InvalidOperationException("A unique payment code could not be generated.");
++    }
++
+     public sealed record Response(Guid BillId, string Status, DateTimeOffset? PublishedAtUtc, int EmailJobCount);
+ }
+diff --git a/src/BillSplitService.Application/Features/PaymentAccounts/ConnectSePay/ConnectSePayHandler.cs b/src/BillSplitService.Application/Features/PaymentAccounts/ConnectSePay/ConnectSePayHandler.cs
+new file mode 100644
+index 0000000..9f85c4b
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/PaymentAccounts/ConnectSePay/ConnectSePayHandler.cs
+@@ -0,0 +1,83 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Features.PaymentAccounts.ConnectSePay;
++
++public sealed class ConnectSePayHandler(
++    IMemberRepository memberRepository,
++    IMemberPaymentConnectionRepository connectionRepository,
++    ISePayBankHubService sePayBankHubService,
++    IUnitOfWork unitOfWork)
++{
++    public async Task<Result<Response>> HandleAsync(
++        Guid memberId,
++        CancellationToken cancellationToken = default)
++    {
++        Member? member = await memberRepository.GetByIdAsync(memberId, cancellationToken);
++        if (member is null || !member.IsActive)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.NotFound,
++                "MemberNotFound",
++                "The member was not found or is inactive.");
++        }
++
++        try
++        {
++            MemberPaymentConnection? connection = await connectionRepository.GetByMemberIdAsync(
++                memberId,
++                forUpdate: true,
++                cancellationToken);
++
++            if (connection is null)
++            {
++                string companyXid = await sePayBankHubService.CreateCompanyAsync(
++                    $"Splitly-{memberId:N}",
++                    cancellationToken);
++
++                connection = new MemberPaymentConnection(memberId, "SePay", companyXid);
++                await connectionRepository.AddAsync(connection, cancellationToken);
++                await unitOfWork.SaveChangesAsync(cancellationToken);
++            }
++            else if (!connection.IsActive)
++            {
++                connection.Activate();
++            }
++
++            // SePay only sends balance-change IPN for an Active company whose
++            // transaction_amount is greater than zero or Unlimited. Enabling
++            // payment-code recognition lets SePay extract SL######## from content.
++            await sePayBankHubService.ConfigureCompanyForPaymentsAsync(
++                connection.ProviderCompanyXid,
++                cancellationToken);
++
++            SePayHostedLink hostedLink = await sePayBankHubService.CreateBankLinkAsync(
++                connection.ProviderCompanyXid,
++                cancellationToken);
++
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++
++            return Result<Response>.Success(new Response(
++                hostedLink.HostedLinkUrl,
++                hostedLink.ExpiresAtUtc));
++        }
++        catch (HttpRequestException)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "SePayBankHubUnavailable",
++                "SePay Bank Hub could not start the bank connection flow.");
++        }
++        catch (InvalidOperationException exception)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "SePayBankHubUnavailable",
++                exception.Message);
++        }
++    }
++
++    public sealed record Response(string HostedLinkUrl, DateTimeOffset? ExpiresAtUtc);
++}
+diff --git a/src/BillSplitService.Application/Features/PaymentAccounts/ListPaymentAccounts/ListPaymentAccountsHandler.cs b/src/BillSplitService.Application/Features/PaymentAccounts/ListPaymentAccounts/ListPaymentAccountsHandler.cs
+new file mode 100644
+index 0000000..d9df14a
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/PaymentAccounts/ListPaymentAccounts/ListPaymentAccountsHandler.cs
+@@ -0,0 +1,52 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Features.PaymentAccounts.ListPaymentAccounts;
++
++public sealed class ListPaymentAccountsHandler(
++    IMemberPaymentAccountRepository paymentAccountRepository)
++{
++    public async Task<Result<IReadOnlyCollection<Item>>> HandleAsync(
++        Guid memberId,
++        CancellationToken cancellationToken = default)
++    {
++        IReadOnlyCollection<MemberPaymentAccount> accounts =
++            await paymentAccountRepository.ListByMemberIdAsync(memberId, cancellationToken: cancellationToken);
++
++        IReadOnlyCollection<Item> result = accounts
++            .OrderByDescending(account => account.IsDefault)
++            .ThenBy(account => account.BankName)
++            .Select(account => new Item(
++                account.Id,
++                account.Provider,
++                account.BankBin,
++                account.BankCode,
++                account.BankName,
++                Mask(account.AccountNumber),
++                account.AccountName,
++                account.Status.ToString(),
++                account.IsDefault,
++                account.IsConnected))
++            .ToArray();
++
++        return Result<IReadOnlyCollection<Item>>.Success(result);
++    }
++
++    private static string Mask(string accountNumber) =>
++        accountNumber.Length <= 4
++            ? new string('*', accountNumber.Length)
++            : new string('*', accountNumber.Length - 4) + accountNumber[^4..];
++
++    public sealed record Item(
++        Guid Id,
++        string Provider,
++        string BankBin,
++        string BankCode,
++        string BankName,
++        string AccountNumberMasked,
++        string AccountName,
++        string Status,
++        bool IsDefault,
++        bool AutomaticReconciliationEnabled);
++}
+diff --git a/src/BillSplitService.Application/Features/PaymentAccounts/SetDefaultPaymentAccount/SetDefaultPaymentAccountHandler.cs b/src/BillSplitService.Application/Features/PaymentAccounts/SetDefaultPaymentAccount/SetDefaultPaymentAccountHandler.cs
+new file mode 100644
+index 0000000..c754ae9
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/PaymentAccounts/SetDefaultPaymentAccount/SetDefaultPaymentAccountHandler.cs
+@@ -0,0 +1,54 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Features.PaymentAccounts.SetDefaultPaymentAccount;
++
++public sealed class SetDefaultPaymentAccountHandler(
++    IMemberPaymentAccountRepository paymentAccountRepository,
++    IUnitOfWork unitOfWork)
++{
++    public async Task<Result<bool>> HandleAsync(
++        Guid memberId,
++        Guid paymentAccountId,
++        CancellationToken cancellationToken = default)
++    {
++        IReadOnlyCollection<MemberPaymentAccount> accounts =
++            await paymentAccountRepository.ListByMemberIdAsync(
++                memberId,
++                forUpdate: true,
++                cancellationToken);
++
++        MemberPaymentAccount? target = accounts.SingleOrDefault(account => account.Id == paymentAccountId);
++        if (target is null)
++        {
++            return Result<bool>.Failure(
++                ResultErrorType.NotFound,
++                "PaymentAccountNotFound",
++                "The payment account was not found.");
++        }
++
++        if (!target.IsConnected)
++        {
++            return Result<bool>.Failure(
++                ResultErrorType.Conflict,
++                "PaymentAccountNotConnected",
++                "Only a connected payment account can be selected as default.");
++        }
++
++        foreach (MemberPaymentAccount account in accounts)
++        {
++            if (account.Id == target.Id)
++            {
++                account.MakeDefault();
++            }
++            else if (account.IsDefault)
++            {
++                account.RemoveDefault();
++            }
++        }
++
++        await unitOfWork.SaveChangesAsync(cancellationToken);
++        return Result<bool>.Success(true);
++    }
++}
+diff --git a/src/BillSplitService.Application/Features/PaymentAccounts/SyncSePayAccounts/SyncSePayAccountsHandler.cs b/src/BillSplitService.Application/Features/PaymentAccounts/SyncSePayAccounts/SyncSePayAccountsHandler.cs
+new file mode 100644
+index 0000000..906453a
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/PaymentAccounts/SyncSePayAccounts/SyncSePayAccountsHandler.cs
+@@ -0,0 +1,148 @@
++using System.Globalization;
++using System.Text;
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.Application.Features.PaymentAccounts.SyncSePayAccounts;
++
++public sealed class SyncSePayAccountsHandler(
++    IMemberPaymentConnectionRepository connectionRepository,
++    IMemberPaymentAccountRepository paymentAccountRepository,
++    ISePayBankHubService sePayBankHubService,
++    IVietQrService vietQrService,
++    IUnitOfWork unitOfWork)
++{
++    public async Task<Result<Response>> HandleAsync(
++        Guid memberId,
++        CancellationToken cancellationToken = default)
++    {
++        MemberPaymentConnection? connection = await connectionRepository.GetByMemberIdAsync(
++            memberId,
++            cancellationToken: cancellationToken);
++        if (connection is null || !connection.IsActive)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "SePayConnectionRequired",
++                "Start the SePay bank connection flow before synchronizing accounts.");
++        }
++
++        IReadOnlyCollection<SePayBankAccountInfo> remoteAccounts;
++        IReadOnlyCollection<VietQrBankInfo> vietQrBanks;
++        try
++        {
++            remoteAccounts = await sePayBankHubService.ListBankAccountsAsync(
++                connection.ProviderCompanyXid,
++                cancellationToken);
++            vietQrBanks = await vietQrService.GetSupportedBanksAsync(cancellationToken);
++        }
++        catch (HttpRequestException)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "PaymentAccountSyncFailed",
++                "Bank account information could not be synchronized from SePay.");
++        }
++        catch (InvalidOperationException exception)
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Conflict,
++                "PaymentAccountSyncFailed",
++                exception.Message);
++        }
++
++        IReadOnlyCollection<MemberPaymentAccount> localAccounts =
++            await paymentAccountRepository.ListByMemberIdAsync(
++                memberId,
++                forUpdate: true,
++                cancellationToken);
++
++        var trackedAccounts = localAccounts.ToList();
++        int synchronized = 0;
++
++        foreach (SePayBankAccountInfo remote in remoteAccounts)
++        {
++            VietQrBankInfo? bank = MatchBank(remote.BrandName, vietQrBanks);
++            if (bank is null)
++            {
++                continue;
++            }
++
++            MemberPaymentAccount? account = localAccounts.SingleOrDefault(item =>
++                string.Equals(item.Provider, "SePay", StringComparison.OrdinalIgnoreCase) &&
++                string.Equals(item.ProviderBankAccountXid, remote.Xid, StringComparison.OrdinalIgnoreCase));
++
++            if (account is null)
++            {
++                account = new MemberPaymentAccount(
++                    memberId,
++                    "SePay",
++                    remote.Xid,
++                    bank.Bin,
++                    bank.Code,
++                    bank.ShortName,
++                    remote.AccountNumber,
++                    remote.AccountHolderName,
++                    isDefault: false);
++
++                await paymentAccountRepository.AddAsync(account, cancellationToken);
++                trackedAccounts.Add(account);
++            }
++            else
++            {
++                account.RefreshFromProvider(
++                    bank.Bin,
++                    bank.Code,
++                    bank.ShortName,
++                    remote.AccountNumber,
++                    remote.AccountHolderName,
++                    remote.IsActive);
++            }
++
++            synchronized++;
++        }
++
++        if (!trackedAccounts.Any(account => account.IsDefault && account.IsConnected))
++        {
++            trackedAccounts.FirstOrDefault(account => account.IsConnected)?.MakeDefault();
++        }
++
++        await unitOfWork.SaveChangesAsync(cancellationToken);
++        return Result<Response>.Success(new Response(synchronized));
++    }
++
++    private static VietQrBankInfo? MatchBank(
++        string brandName,
++        IReadOnlyCollection<VietQrBankInfo> banks)
++    {
++        string remote = Normalize(brandName);
++        return banks.FirstOrDefault(bank =>
++            Normalize(bank.ShortName) == remote ||
++            Normalize(bank.Code) == remote ||
++            Normalize(bank.Name) == remote);
++    }
++
++    private static string Normalize(string value)
++    {
++        string decomposed = value.Trim().Normalize(NormalizationForm.FormD);
++        var builder = new StringBuilder(decomposed.Length);
++        foreach (char character in decomposed)
++        {
++            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
++            {
++                continue;
++            }
++
++            if (char.IsLetterOrDigit(character))
++            {
++                builder.Append(char.ToUpperInvariant(character));
++            }
++        }
++
++        return builder.ToString();
++    }
++
++    public sealed record Response(int SynchronizedAccountCount);
++}
+diff --git a/src/BillSplitService.Application/Features/Payments/ReconcileSePayTransaction/ReconcileSePayTransactionHandler.cs b/src/BillSplitService.Application/Features/Payments/ReconcileSePayTransaction/ReconcileSePayTransactionHandler.cs
+new file mode 100644
+index 0000000..e6628fd
+--- /dev/null
++++ b/src/BillSplitService.Application/Features/Payments/ReconcileSePayTransaction/ReconcileSePayTransactionHandler.cs
+@@ -0,0 +1,218 @@
++using System.Globalization;
++using System.Text.RegularExpressions;
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Application.Abstractions.Services;
++using BillSplitService.Application.Models;
++using BillSplitService.Domain.Entities;
++using BillSplitService.Domain.Enums;
++
++namespace BillSplitService.Application.Features.Payments.ReconcileSePayTransaction;
++
++public sealed partial class ReconcileSePayTransactionHandler(
++    IBillRepository billRepository,
++    IPaymentReconciliationRepository reconciliationRepository,
++    IRepository<EmailJob> emailJobRepository,
++    IRepository<AuditLog> auditRepository,
++    IUnitOfWork unitOfWork,
++    IClock clock)
++{
++    public async Task<Result<Response>> HandleAsync(
++        SePayBalanceNotification notification,
++        CancellationToken cancellationToken = default)
++    {
++        if (string.IsNullOrWhiteSpace(notification.TransactionId))
++        {
++            return Result<Response>.Failure(
++                ResultErrorType.Validation,
++                "InvalidSePayTransaction",
++                "SePay transaction_id is required.");
++        }
++
++        if (await reconciliationRepository.ExistsByProviderTransactionIdAsync(
++                "SePay",
++                notification.TransactionId,
++                cancellationToken))
++        {
++            return Result<Response>.Success(new Response("Duplicate", null, null, null));
++        }
++
++        DateTimeOffset now = clock.UtcNow;
++        DateTimeOffset transactionAtUtc = ParseTransactionTime(notification.TransactionDate, now);
++        string? paymentCode = NormalizePaymentCode(notification.PaymentCode)
++            ?? ExtractPaymentCode(notification.Content);
++
++        var reconciliation = new PaymentReconciliation(
++            "SePay",
++            notification.TransactionId,
++            notification.BankAccountXid,
++            notification.AccountNumber,
++            paymentCode,
++            notification.TransferType,
++            notification.Amount,
++            notification.Content,
++            notification.ReferenceCode,
++            transactionAtUtc);
++
++        await reconciliationRepository.AddAsync(reconciliation, cancellationToken);
++
++        if (!string.Equals(notification.TransferType, "credit", StringComparison.OrdinalIgnoreCase))
++        {
++            reconciliation.MarkIgnored("NonCreditTransaction", now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("Ignored", null, null, null));
++        }
++
++        if (notification.Amount <= 0)
++        {
++            reconciliation.MarkIgnored("NonPositiveAmount", now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("Ignored", null, null, null));
++        }
++
++        if (string.IsNullOrWhiteSpace(paymentCode))
++        {
++            reconciliation.RequireReview("PaymentCodeNotFound", null, now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("RequiresReview", null, null, null));
++        }
++
++        Bill? bill = await billRepository.GetByPaymentCodeAsync(paymentCode, cancellationToken);
++        BillSplit? split = bill?.Splits.SingleOrDefault(item =>
++            string.Equals(item.PaymentCode, paymentCode, StringComparison.OrdinalIgnoreCase));
++        if (bill is null || split is null)
++        {
++            reconciliation.RequireReview("PaymentCodeNotFound", null, now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("RequiresReview", null, null, null));
++        }
++
++        if (string.IsNullOrWhiteSpace(bill.ReceivingProviderBankAccountXid) ||
++            !string.Equals(
++                bill.ReceivingProviderBankAccountXid,
++                notification.BankAccountXid,
++                StringComparison.OrdinalIgnoreCase) ||
++            !string.Equals(
++                NormalizeAccountNumber(bill.PaymentAccountNumber),
++                NormalizeAccountNumber(notification.AccountNumber),
++                StringComparison.OrdinalIgnoreCase))
++        {
++            reconciliation.RequireReview("ReceivingAccountMismatch", split.Id, now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("RequiresReview", split.Id, null, null));
++        }
++
++        if (bill.Status is BillStatus.Draft or BillStatus.Cancelled)
++        {
++            reconciliation.RequireReview("BillDoesNotAcceptPayment", split.Id, now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("RequiresReview", split.Id, null, bill.Status.ToString()));
++        }
++
++        if (split.RemainingAmount <= 0 || notification.Amount > split.RemainingAmount)
++        {
++            reconciliation.RequireReview(
++                split.RemainingAmount <= 0 ? "SplitAlreadyPaid" : "Overpayment",
++                split.Id,
++                now);
++            await unitOfWork.SaveChangesAsync(cancellationToken);
++            return Result<Response>.Success(new Response("RequiresReview", split.Id, null, bill.Status.ToString()));
++        }
++
++        Payment payment = split.RecordPayment(
++            notification.Amount,
++            split.MemberId,
++            note: $"SePay {notification.ReferenceCode ?? notification.TransactionId}",
++            method: "SePayBankTransfer",
++            paidAtUtc: transactionAtUtc,
++            confirmedByMemberId: null);
++        payment.AttachProviderReference("SePay", $"sepay:{notification.TransactionId}");
++
++        bill.RefreshPaymentStatus(now);
++        reconciliation.MarkProcessed(split.Id, payment.Id, now);
++
++        await emailJobRepository.AddAsync(
++            new EmailJob(
++                split.EmailSnapshot,
++                EmailJobType.PaymentConfirmation,
++                nameof(Payment),
++                payment.Id,
++                now),
++            cancellationToken);
++
++        await auditRepository.AddAsync(
++            new AuditLog(
++                null,
++                "AutomaticPaymentRecorded",
++                nameof(Payment),
++                payment.Id,
++                now,
++                newValue: $"{notification.Amount} {bill.Currency}; SePay:{notification.TransactionId}"),
++            cancellationToken);
++
++        await unitOfWork.SaveChangesAsync(cancellationToken);
++
++        return Result<Response>.Success(new Response(
++            "Processed",
++            split.Id,
++            payment.Id,
++            bill.Status.ToString()));
++    }
++
++    private static string NormalizeAccountNumber(string? value) =>
++        value?.Trim().Replace(" ", string.Empty) ?? string.Empty;
++
++    private static string? NormalizePaymentCode(string? value)
++    {
++        if (string.IsNullOrWhiteSpace(value))
++        {
++            return null;
++        }
++
++        Match match = PaymentCodeRegex().Match(value.ToUpperInvariant());
++        return match.Success ? match.Value : null;
++    }
++
++    private static string? ExtractPaymentCode(string content)
++    {
++        Match match = PaymentCodeRegex().Match(content?.ToUpperInvariant() ?? string.Empty);
++        return match.Success ? match.Value : null;
++    }
++
++    private static DateTimeOffset ParseTransactionTime(string value, DateTimeOffset fallbackUtc)
++    {
++        // Bank Hub examples use yyyy-MM-dd HH:mm:ss without an offset. Treat that
++        // format as Vietnam time; if SePay sends an ISO-8601 offset, honor it.
++        if (DateTime.TryParseExact(
++                value,
++                "yyyy-MM-dd HH:mm:ss",
++                CultureInfo.InvariantCulture,
++                DateTimeStyles.None,
++                out DateTime localVietnam))
++        {
++            return new DateTimeOffset(
++                    DateTime.SpecifyKind(localVietnam, DateTimeKind.Unspecified),
++                    TimeSpan.FromHours(7))
++                .ToUniversalTime();
++        }
++
++        if (DateTimeOffset.TryParse(
++                value,
++                CultureInfo.InvariantCulture,
++                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
++                out DateTimeOffset offset))
++        {
++            return offset;
++        }
++
++        return fallbackUtc;
++    }
++
++    [GeneratedRegex(@"\bSL\d{8}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
++    private static partial Regex PaymentCodeRegex();
++
++    public sealed record Response(
++        string ReconciliationStatus,
++        Guid? BillSplitId,
++        Guid? PaymentId,
++        string? BillStatus);
++}
+diff --git a/src/BillSplitService.Application/Models/SePayBalanceNotification.cs b/src/BillSplitService.Application/Models/SePayBalanceNotification.cs
+new file mode 100644
+index 0000000..9646ca7
+--- /dev/null
++++ b/src/BillSplitService.Application/Models/SePayBalanceNotification.cs
+@@ -0,0 +1,13 @@
++namespace BillSplitService.Application.Models;
++
++public sealed record SePayBalanceNotification(
++    string Gateway,
++    string TransactionDate,
++    string AccountNumber,
++    string BankAccountXid,
++    string? PaymentCode,
++    string Content,
++    string TransferType,
++    decimal Amount,
++    string? ReferenceCode,
++    string TransactionId);
+diff --git a/src/BillSplitService.Application/Services/PaymentCodeGenerator.cs b/src/BillSplitService.Application/Services/PaymentCodeGenerator.cs
+new file mode 100644
+index 0000000..e8086b9
+--- /dev/null
++++ b/src/BillSplitService.Application/Services/PaymentCodeGenerator.cs
+@@ -0,0 +1,15 @@
++using System.Security.Cryptography;
++using BillSplitService.Application.Abstractions.Services;
++
++namespace BillSplitService.Application.Services;
++
++public sealed class PaymentCodeGenerator : IPaymentCodeGenerator
++{
++    private const string Prefix = "SL";
++
++    public string Generate()
++    {
++        int suffix = RandomNumberGenerator.GetInt32(0, 100_000_000);
++        return $"{Prefix}{suffix:D8}";
++    }
++}
+diff --git a/src/BillSplitService.Domain/Entities/Bill.cs b/src/BillSplitService.Domain/Entities/Bill.cs
+index b1ca605..f91c286 100644
+--- a/src/BillSplitService.Domain/Entities/Bill.cs
++++ b/src/BillSplitService.Domain/Entities/Bill.cs
+@@ -65,6 +65,9 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+     public string? PaymentBankName { get; private set; }
+     public string? PaymentAccountNumber { get; private set; }
+     public string? PaymentAccountName { get; private set; }
++    public Guid? ReceivingPaymentAccountId { get; private set; }
++    public string? ReceivingProvider { get; private set; }
++    public string? ReceivingProviderBankAccountXid { get; private set; }
+     public bool HasVietQrPaymentDestination =>
+         !string.IsNullOrWhiteSpace(PaymentBankBin) &&
+         !string.IsNullOrWhiteSpace(PaymentBankName) &&
+@@ -217,6 +220,32 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
+         PaymentBankName = normalizedBankName;
+         PaymentAccountNumber = normalizedAccountNumber;
+         PaymentAccountName = normalizedAccountName;
++        ReceivingPaymentAccountId = null;
++        ReceivingProvider = null;
++        ReceivingProviderBankAccountXid = null;
++    }
++
++    public void ConfigureConnectedPaymentDestination(
++        Guid paymentAccountId,
++        string provider,
++        string providerBankAccountXid,
++        string bankBin,
++        string bankName,
++        string accountNumber,
++        string accountName)
++    {
++        if (paymentAccountId == Guid.Empty)
++        {
++            throw new ArgumentException("Payment account ID is required.", nameof(paymentAccountId));
++        }
++
++        ArgumentException.ThrowIfNullOrWhiteSpace(provider);
++        ArgumentException.ThrowIfNullOrWhiteSpace(providerBankAccountXid);
++
++        ConfigureVietQrPaymentDestination(bankBin, bankName, accountNumber, accountName);
++        ReceivingPaymentAccountId = paymentAccountId;
++        ReceivingProvider = provider.Trim();
++        ReceivingProviderBankAccountXid = providerBankAccountXid.Trim();
+     }
+ 
+     public void Publish(DateTimeOffset publishedAtUtc)
+diff --git a/src/BillSplitService.Domain/Entities/BillSplit.cs b/src/BillSplitService.Domain/Entities/BillSplit.cs
+index eeaca51..5afc291 100644
+--- a/src/BillSplitService.Domain/Entities/BillSplit.cs
++++ b/src/BillSplitService.Domain/Entities/BillSplit.cs
+@@ -26,6 +26,7 @@ public sealed class BillSplit : BaseEntity
+     public DateTimeOffset? PaidAtUtc { get; private set; }
+     public int ReminderCount { get; private set; }
+     public DateTimeOffset? LastReminderAtUtc { get; private set; }
++    public string? PaymentCode { get; private set; }
+     public decimal RemainingAmount => Amount - PaidAmount;
+ 
+     public Bill Bill { get; private set; } = null!;
+@@ -48,6 +49,23 @@ public sealed class BillSplit : BaseEntity
+         Status = BillSplitStatus.AwaitingPayment;
+     }
+ 
++    internal void AssignPaymentCode(string paymentCode)
++    {
++        if (Status == BillSplitStatus.Paid || PaidAmount > 0)
++        {
++            throw new InvalidOperationException("A paid split cannot receive a new payment code.");
++        }
++
++        ArgumentException.ThrowIfNullOrWhiteSpace(paymentCode);
++        string normalized = paymentCode.Trim().ToUpperInvariant();
++        if (normalized.Length is < 4 or > 32 || normalized.Any(character => !char.IsLetterOrDigit(character)))
++        {
++            throw new ArgumentException("Payment code must contain 4 to 32 letters or digits.", nameof(paymentCode));
++        }
++
++        PaymentCode = normalized;
++    }
++
+     public Payment RecordPayment(
+         decimal amount,
+         Guid paidByMemberId,
+diff --git a/src/BillSplitService.Domain/Entities/MemberPaymentAccount.cs b/src/BillSplitService.Domain/Entities/MemberPaymentAccount.cs
+new file mode 100644
+index 0000000..f60c9cd
+--- /dev/null
++++ b/src/BillSplitService.Domain/Entities/MemberPaymentAccount.cs
+@@ -0,0 +1,118 @@
++using BillSplitService.Domain.Common;
++using BillSplitService.Domain.Enums;
++
++namespace BillSplitService.Domain.Entities;
++
++public sealed class MemberPaymentAccount : AuditableEntity, IAggregateRoot
++{
++    private MemberPaymentAccount()
++    {
++    }
++
++    public MemberPaymentAccount(
++        Guid memberId,
++        string provider,
++        string providerBankAccountXid,
++        string bankBin,
++        string bankCode,
++        string bankName,
++        string accountNumber,
++        string accountName,
++        bool isDefault)
++    {
++        if (memberId == Guid.Empty)
++        {
++            throw new ArgumentException("Member ID is required.", nameof(memberId));
++        }
++
++        MemberId = memberId;
++        Provider = NormalizeRequired(provider, nameof(provider));
++        ProviderBankAccountXid = NormalizeRequired(providerBankAccountXid, nameof(providerBankAccountXid));
++        BankBin = NormalizeBankBin(bankBin);
++        BankCode = NormalizeRequired(bankCode, nameof(bankCode));
++        BankName = NormalizeRequired(bankName, nameof(bankName));
++        AccountNumber = NormalizeAccountNumber(accountNumber);
++        AccountName = NormalizeRequired(accountName, nameof(accountName));
++        IsDefault = isDefault;
++        Status = PaymentAccountStatus.Connected;
++    }
++
++    public Guid MemberId { get; private set; }
++    public string Provider { get; private set; } = string.Empty;
++    public string ProviderBankAccountXid { get; private set; } = string.Empty;
++    public string BankBin { get; private set; } = string.Empty;
++    public string BankCode { get; private set; } = string.Empty;
++    public string BankName { get; private set; } = string.Empty;
++    public string AccountNumber { get; private set; } = string.Empty;
++    public string AccountName { get; private set; } = string.Empty;
++    public PaymentAccountStatus Status { get; private set; } = PaymentAccountStatus.Connected;
++    public bool IsDefault { get; private set; }
++
++    public bool IsConnected => Status == PaymentAccountStatus.Connected;
++
++    public void RefreshFromProvider(
++        string bankBin,
++        string bankCode,
++        string bankName,
++        string accountNumber,
++        string accountName,
++        bool active)
++    {
++        BankBin = NormalizeBankBin(bankBin);
++        BankCode = NormalizeRequired(bankCode, nameof(bankCode));
++        BankName = NormalizeRequired(bankName, nameof(bankName));
++        AccountNumber = NormalizeAccountNumber(accountNumber);
++        AccountName = NormalizeRequired(accountName, nameof(accountName));
++        Status = active ? PaymentAccountStatus.Connected : PaymentAccountStatus.Inactive;
++        if (!active)
++        {
++            IsDefault = false;
++        }
++    }
++
++    public void MakeDefault()
++    {
++        if (!IsConnected)
++        {
++            throw new InvalidOperationException("Only a connected payment account can be the default.");
++        }
++
++        IsDefault = true;
++    }
++
++    public void RemoveDefault() => IsDefault = false;
++
++    public void Disconnect()
++    {
++        Status = PaymentAccountStatus.Disconnected;
++        IsDefault = false;
++    }
++
++    private static string NormalizeRequired(string value, string parameterName)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(value, parameterName);
++        return value.Trim();
++    }
++
++    private static string NormalizeBankBin(string bankBin)
++    {
++        string normalized = NormalizeRequired(bankBin, nameof(bankBin));
++        if (normalized.Length != 6 || normalized.Any(character => !char.IsDigit(character)))
++        {
++            throw new ArgumentException("Bank BIN must contain exactly 6 digits.", nameof(bankBin));
++        }
++
++        return normalized;
++    }
++
++    private static string NormalizeAccountNumber(string accountNumber)
++    {
++        string normalized = NormalizeRequired(accountNumber, nameof(accountNumber)).Replace(" ", string.Empty);
++        if (normalized.Length is < 3 or > 50)
++        {
++            throw new ArgumentException("Account number must contain 3 to 50 characters.", nameof(accountNumber));
++        }
++
++        return normalized;
++    }
++}
+diff --git a/src/BillSplitService.Domain/Entities/MemberPaymentConnection.cs b/src/BillSplitService.Domain/Entities/MemberPaymentConnection.cs
+new file mode 100644
+index 0000000..834c329
+--- /dev/null
++++ b/src/BillSplitService.Domain/Entities/MemberPaymentConnection.cs
+@@ -0,0 +1,33 @@
++using BillSplitService.Domain.Common;
++
++namespace BillSplitService.Domain.Entities;
++
++public sealed class MemberPaymentConnection : AuditableEntity, IAggregateRoot
++{
++    private MemberPaymentConnection()
++    {
++    }
++
++    public MemberPaymentConnection(Guid memberId, string provider, string providerCompanyXid)
++    {
++        if (memberId == Guid.Empty)
++        {
++            throw new ArgumentException("Member ID is required.", nameof(memberId));
++        }
++
++        ArgumentException.ThrowIfNullOrWhiteSpace(provider);
++        ArgumentException.ThrowIfNullOrWhiteSpace(providerCompanyXid);
++
++        MemberId = memberId;
++        Provider = provider.Trim();
++        ProviderCompanyXid = providerCompanyXid.Trim();
++    }
++
++    public Guid MemberId { get; private set; }
++    public string Provider { get; private set; } = string.Empty;
++    public string ProviderCompanyXid { get; private set; } = string.Empty;
++    public bool IsActive { get; private set; } = true;
++
++    public void Deactivate() => IsActive = false;
++    public void Activate() => IsActive = true;
++}
+diff --git a/src/BillSplitService.Domain/Entities/Payment.cs b/src/BillSplitService.Domain/Entities/Payment.cs
+index d469058..97cf98b 100644
+--- a/src/BillSplitService.Domain/Entities/Payment.cs
++++ b/src/BillSplitService.Domain/Entities/Payment.cs
+@@ -33,7 +33,23 @@ public sealed class Payment : BaseEntity
+     public string Method { get; private set; } = "Manual";
+     public string? Note { get; private set; }
+     public Guid? ConfirmedByMemberId { get; private set; }
++    public string? Provider { get; private set; }
++    public string? ExternalReference { get; private set; }
+ 
+     public BillSplit BillSplit { get; private set; } = null!;
+     public Member PaidByMember { get; private set; } = null!;
++
++    public void AttachProviderReference(string provider, string externalReference)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(provider);
++        ArgumentException.ThrowIfNullOrWhiteSpace(externalReference);
++
++        if (!string.IsNullOrWhiteSpace(ExternalReference))
++        {
++            throw new InvalidOperationException("The payment already has an external provider reference.");
++        }
++
++        Provider = provider.Trim();
++        ExternalReference = externalReference.Trim();
++    }
+ }
+diff --git a/src/BillSplitService.Domain/Entities/PaymentReconciliation.cs b/src/BillSplitService.Domain/Entities/PaymentReconciliation.cs
+new file mode 100644
+index 0000000..841896c
+--- /dev/null
++++ b/src/BillSplitService.Domain/Entities/PaymentReconciliation.cs
+@@ -0,0 +1,88 @@
++using BillSplitService.Domain.Common;
++using BillSplitService.Domain.Enums;
++
++namespace BillSplitService.Domain.Entities;
++
++public sealed class PaymentReconciliation : AuditableEntity, IAggregateRoot
++{
++    private PaymentReconciliation()
++    {
++    }
++
++    public PaymentReconciliation(
++        string provider,
++        string providerTransactionId,
++        string providerBankAccountXid,
++        string accountNumber,
++        string? paymentCode,
++        string transferType,
++        decimal amount,
++        string content,
++        string? referenceCode,
++        DateTimeOffset transactionAtUtc)
++    {
++        Provider = NormalizeRequired(provider, nameof(provider));
++        ProviderTransactionId = NormalizeRequired(providerTransactionId, nameof(providerTransactionId));
++        ProviderBankAccountXid = NormalizeRequired(providerBankAccountXid, nameof(providerBankAccountXid));
++        AccountNumber = NormalizeRequired(accountNumber, nameof(accountNumber));
++        PaymentCode = string.IsNullOrWhiteSpace(paymentCode) ? null : paymentCode.Trim().ToUpperInvariant();
++        TransferType = NormalizeRequired(transferType, nameof(transferType)).ToLowerInvariant();
++        Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
++        Content = content?.Trim() ?? string.Empty;
++        ReferenceCode = referenceCode?.Trim();
++        TransactionAtUtc = transactionAtUtc;
++        Status = PaymentReconciliationStatus.Received;
++    }
++
++    public string Provider { get; private set; } = string.Empty;
++    public string ProviderTransactionId { get; private set; } = string.Empty;
++    public string ProviderBankAccountXid { get; private set; } = string.Empty;
++    public string AccountNumber { get; private set; } = string.Empty;
++    public string? PaymentCode { get; private set; }
++    public string TransferType { get; private set; } = string.Empty;
++    public decimal Amount { get; private set; }
++    public string Content { get; private set; } = string.Empty;
++    public string? ReferenceCode { get; private set; }
++    public DateTimeOffset TransactionAtUtc { get; private set; }
++    public PaymentReconciliationStatus Status { get; private set; }
++    public Guid? MatchedBillSplitId { get; private set; }
++    public Guid? CreatedPaymentId { get; private set; }
++    public string? FailureReason { get; private set; }
++    public DateTimeOffset? ProcessedAtUtc { get; private set; }
++
++    public void MarkProcessed(Guid billSplitId, Guid paymentId, DateTimeOffset processedAtUtc)
++    {
++        MatchedBillSplitId = billSplitId;
++        CreatedPaymentId = paymentId;
++        Status = PaymentReconciliationStatus.Processed;
++        FailureReason = null;
++        ProcessedAtUtc = processedAtUtc;
++    }
++
++    public void MarkIgnored(string reason, DateTimeOffset processedAtUtc)
++    {
++        Status = PaymentReconciliationStatus.Ignored;
++        FailureReason = NormalizeReason(reason);
++        ProcessedAtUtc = processedAtUtc;
++    }
++
++    public void RequireReview(string reason, Guid? billSplitId, DateTimeOffset processedAtUtc)
++    {
++        Status = PaymentReconciliationStatus.RequiresReview;
++        MatchedBillSplitId = billSplitId;
++        FailureReason = NormalizeReason(reason);
++        ProcessedAtUtc = processedAtUtc;
++    }
++
++    private static string NormalizeRequired(string value, string parameterName)
++    {
++        ArgumentException.ThrowIfNullOrWhiteSpace(value, parameterName);
++        return value.Trim();
++    }
++
++    private static string NormalizeReason(string value)
++    {
++        string normalized = NormalizeRequired(value, nameof(value));
++        return normalized.Length <= 500 ? normalized : normalized[..500];
++    }
++}
+diff --git a/src/BillSplitService.Domain/Enums/PaymentAccountStatus.cs b/src/BillSplitService.Domain/Enums/PaymentAccountStatus.cs
+new file mode 100644
+index 0000000..6c7c12b
+--- /dev/null
++++ b/src/BillSplitService.Domain/Enums/PaymentAccountStatus.cs
+@@ -0,0 +1,8 @@
++namespace BillSplitService.Domain.Enums;
++
++public enum PaymentAccountStatus
++{
++    Connected = 1,
++    Inactive = 2,
++    Disconnected = 3
++}
+diff --git a/src/BillSplitService.Domain/Enums/PaymentReconciliationStatus.cs b/src/BillSplitService.Domain/Enums/PaymentReconciliationStatus.cs
+new file mode 100644
+index 0000000..8a3ee43
+--- /dev/null
++++ b/src/BillSplitService.Domain/Enums/PaymentReconciliationStatus.cs
+@@ -0,0 +1,9 @@
++namespace BillSplitService.Domain.Enums;
++
++public enum PaymentReconciliationStatus
++{
++    Received = 1,
++    Processed = 2,
++    Ignored = 3,
++    RequiresReview = 4
++}
+diff --git a/src/BillSplitService.Infrastructure/DependencyInjection.cs b/src/BillSplitService.Infrastructure/DependencyInjection.cs
+index a2c0bea..6bddfe8 100644
+--- a/src/BillSplitService.Infrastructure/DependencyInjection.cs
++++ b/src/BillSplitService.Infrastructure/DependencyInjection.cs
+@@ -6,6 +6,7 @@ using BillSplitService.Infrastructure.Email;
+ using BillSplitService.Infrastructure.Services;
+ using BillSplitService.Infrastructure.Authentication;
+ using BillSplitService.Infrastructure.VietQr;
++using BillSplitService.Infrastructure.SePay;
+ using Microsoft.EntityFrameworkCore;
+ using Microsoft.Extensions.Configuration;
+ using Microsoft.Extensions.DependencyInjection;
+@@ -33,6 +34,9 @@ public static class DependencyInjection
+         services.AddScoped<IMemberRepository, MemberRepository>();
+         services.AddScoped<IExpenseGroupRepository, ExpenseGroupRepository>();
+         services.AddScoped<IAuthenticationRepository, AuthenticationRepository>();
++        services.AddScoped<IMemberPaymentConnectionRepository, MemberPaymentConnectionRepository>();
++        services.AddScoped<IMemberPaymentAccountRepository, MemberPaymentAccountRepository>();
++        services.AddScoped<IPaymentReconciliationRepository, PaymentReconciliationRepository>();
+         services.AddScoped<IRequestContext, NullRequestContext>();
+         services.AddScoped<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
+         services.AddScoped<IAccessTokenService, JweAccessTokenService>();
+@@ -42,6 +46,14 @@ public static class DependencyInjection
+             client.BaseAddress = new Uri("https://api.vietqr.io/");
+             client.Timeout = TimeSpan.FromSeconds(10);
+         });
++        services.AddHttpClient<ISePayBankHubService, SePayBankHubService>(client =>
++        {
++            string baseUrl = configuration["SePay:BankHubBaseUrl"]?.TrimEnd('/')
++                ?? "https://bankhub-api-sandbox.sepay.vn";
++            client.BaseAddress = new Uri(baseUrl + "/");
++            client.Timeout = TimeSpan.FromSeconds(20);
++        });
++        services.AddSingleton<ISePayIpnAuthenticator, SePayIpnAuthenticator>();
+         services.AddHostedService<EmailJobWorker>();
+ 
+         return services;
+diff --git a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+index 0be76af..7311be8 100644
+--- a/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
++++ b/src/BillSplitService.Infrastructure/Email/EmailJobWorker.cs
+@@ -112,7 +112,7 @@ internal sealed class EmailJobWorker(
+                 throw new InvalidOperationException("The bill split no longer has an amount to collect.");
+             }
+ 
+-            string transferContent = $"SPLITLY {split.Id:N}";
++            string transferContent = split.PaymentCode ?? $"SPLITLY {split.Id:N}";
+             string qrImageUrl = vietQrService.BuildPaymentQrImageUrl(
+                 bill.PaymentBankBin!,
+                 bill.PaymentAccountNumber!,
+diff --git a/src/BillSplitService.Infrastructure/Persistence/BillSplitDbContext.cs b/src/BillSplitService.Infrastructure/Persistence/BillSplitDbContext.cs
+index 5e5ca5f..f2abfde 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/BillSplitDbContext.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/BillSplitDbContext.cs
+@@ -16,6 +16,9 @@ public sealed class BillSplitDbContext(
+     public DbSet<Bill> Bills => Set<Bill>();
+     public DbSet<BillSplit> BillSplits => Set<BillSplit>();
+     public DbSet<Payment> Payments => Set<Payment>();
++    public DbSet<MemberPaymentConnection> MemberPaymentConnections => Set<MemberPaymentConnection>();
++    public DbSet<MemberPaymentAccount> MemberPaymentAccounts => Set<MemberPaymentAccount>();
++    public DbSet<PaymentReconciliation> PaymentReconciliations => Set<PaymentReconciliation>();
+     public DbSet<UserSession> UserSessions => Set<UserSession>();
+     public DbSet<EmailJob> EmailJobs => Set<EmailJob>();
+     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
+index a9c8a96..7903327 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillConfiguration.cs
+@@ -21,6 +21,10 @@ internal sealed class BillConfiguration : IEntityTypeConfiguration<Bill>
+         builder.Property(bill => bill.PaymentBankName).HasMaxLength(150);
+         builder.Property(bill => bill.PaymentAccountNumber).HasMaxLength(19);
+         builder.Property(bill => bill.PaymentAccountName).HasMaxLength(100);
++        builder.Property(bill => bill.ReceivingProvider).HasMaxLength(30);
++        builder.Property(bill => bill.ReceivingProviderBankAccountXid).HasMaxLength(100);
++        builder.HasIndex(bill => bill.ReceivingPaymentAccountId);
++        builder.HasIndex(bill => bill.ReceivingProviderBankAccountXid);
+         builder.Ignore(bill => bill.HasVietQrPaymentDestination);
+         builder.Ignore(bill => bill.PaidAmount);
+         builder.Ignore(bill => bill.OutstandingAmount);
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillSplitConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillSplitConfiguration.cs
+index 5ad2612..ce55b92 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Configurations/BillSplitConfiguration.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/BillSplitConfiguration.cs
+@@ -14,8 +14,10 @@ internal sealed class BillSplitConfiguration : IEntityTypeConfiguration<BillSpli
+         builder.Property(split => split.PaidAmount).HasPrecision(18, 2);
+         builder.Property(split => split.Status).HasConversion<string>().HasMaxLength(20);
+         builder.Property(split => split.EmailSnapshot).HasMaxLength(320).IsRequired();
++        builder.Property(split => split.PaymentCode).HasMaxLength(32);
+         builder.Ignore(split => split.RemainingAmount);
+         builder.HasIndex(split => new { split.BillId, split.MemberId }).IsUnique();
++        builder.HasIndex(split => split.PaymentCode).IsUnique();
+ 
+         builder
+             .HasOne(split => split.Bill)
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentAccountConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentAccountConfiguration.cs
+new file mode 100644
+index 0000000..a724e04
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentAccountConfiguration.cs
+@@ -0,0 +1,33 @@
++using BillSplitService.Domain.Entities;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.EntityFrameworkCore.Metadata.Builders;
++
++namespace BillSplitService.Infrastructure.Persistence.Configurations;
++
++internal sealed class MemberPaymentAccountConfiguration : IEntityTypeConfiguration<MemberPaymentAccount>
++{
++    public void Configure(EntityTypeBuilder<MemberPaymentAccount> builder)
++    {
++        builder.ToTable("MemberPaymentAccounts");
++        builder.HasKey(account => account.Id);
++        builder.Property(account => account.Provider).HasMaxLength(30).IsRequired();
++        builder.Property(account => account.ProviderBankAccountXid).HasMaxLength(100).IsRequired();
++        builder.Property(account => account.BankBin).HasMaxLength(6).IsRequired();
++        builder.Property(account => account.BankCode).HasMaxLength(30).IsRequired();
++        builder.Property(account => account.BankName).HasMaxLength(150).IsRequired();
++        builder.Property(account => account.AccountNumber).HasMaxLength(50).IsRequired();
++        builder.Property(account => account.AccountName).HasMaxLength(150).IsRequired();
++        builder.Property(account => account.Status).HasConversion<string>().HasMaxLength(30).IsRequired();
++        builder.Ignore(account => account.IsConnected);
++
++        builder.HasIndex(account => new { account.MemberId, account.Provider, account.ProviderBankAccountXid }).IsUnique();
++        builder.HasIndex(account => new { account.MemberId, account.IsDefault });
++        builder.HasIndex(account => account.ProviderBankAccountXid);
++
++        builder
++            .HasOne<Member>()
++            .WithMany()
++            .HasForeignKey(account => account.MemberId)
++            .OnDelete(DeleteBehavior.Restrict);
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentConnectionConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentConnectionConfiguration.cs
+new file mode 100644
+index 0000000..cc17d1a
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/MemberPaymentConnectionConfiguration.cs
+@@ -0,0 +1,24 @@
++using BillSplitService.Domain.Entities;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.EntityFrameworkCore.Metadata.Builders;
++
++namespace BillSplitService.Infrastructure.Persistence.Configurations;
++
++internal sealed class MemberPaymentConnectionConfiguration : IEntityTypeConfiguration<MemberPaymentConnection>
++{
++    public void Configure(EntityTypeBuilder<MemberPaymentConnection> builder)
++    {
++        builder.ToTable("MemberPaymentConnections");
++        builder.HasKey(connection => connection.Id);
++        builder.Property(connection => connection.Provider).HasMaxLength(30).IsRequired();
++        builder.Property(connection => connection.ProviderCompanyXid).HasMaxLength(100).IsRequired();
++        builder.HasIndex(connection => new { connection.MemberId, connection.Provider }).IsUnique();
++        builder.HasIndex(connection => connection.ProviderCompanyXid).IsUnique();
++
++        builder
++            .HasOne<Member>()
++            .WithMany()
++            .HasForeignKey(connection => connection.MemberId)
++            .OnDelete(DeleteBehavior.Restrict);
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentConfiguration.cs
+index ba97943..eaae7a6 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentConfiguration.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentConfiguration.cs
+@@ -13,6 +13,11 @@ internal sealed class PaymentConfiguration : IEntityTypeConfiguration<Payment>
+         builder.Property(payment => payment.Amount).HasPrecision(18, 2);
+         builder.Property(payment => payment.Note).HasMaxLength(500);
+         builder.Property(payment => payment.Method).HasMaxLength(50).IsRequired();
++        builder.Property(payment => payment.Provider).HasMaxLength(30);
++        builder.Property(payment => payment.ExternalReference).HasMaxLength(200);
++        builder.HasIndex(payment => payment.ExternalReference)
++            .IsUnique()
++            .HasFilter("\"ExternalReference\" IS NOT NULL");
+ 
+         builder
+             .HasOne(payment => payment.BillSplit)
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentReconciliationConfiguration.cs b/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentReconciliationConfiguration.cs
+new file mode 100644
+index 0000000..e084a3b
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Configurations/PaymentReconciliationConfiguration.cs
+@@ -0,0 +1,29 @@
++using BillSplitService.Domain.Entities;
++using Microsoft.EntityFrameworkCore;
++using Microsoft.EntityFrameworkCore.Metadata.Builders;
++
++namespace BillSplitService.Infrastructure.Persistence.Configurations;
++
++internal sealed class PaymentReconciliationConfiguration : IEntityTypeConfiguration<PaymentReconciliation>
++{
++    public void Configure(EntityTypeBuilder<PaymentReconciliation> builder)
++    {
++        builder.ToTable("PaymentReconciliations");
++        builder.HasKey(item => item.Id);
++        builder.Property(item => item.Provider).HasMaxLength(30).IsRequired();
++        builder.Property(item => item.ProviderTransactionId).HasMaxLength(150).IsRequired();
++        builder.Property(item => item.ProviderBankAccountXid).HasMaxLength(100).IsRequired();
++        builder.Property(item => item.AccountNumber).HasMaxLength(50).IsRequired();
++        builder.Property(item => item.PaymentCode).HasMaxLength(32);
++        builder.Property(item => item.TransferType).HasMaxLength(20).IsRequired();
++        builder.Property(item => item.Amount).HasPrecision(18, 2);
++        builder.Property(item => item.Content).HasMaxLength(1000).IsRequired();
++        builder.Property(item => item.ReferenceCode).HasMaxLength(200);
++        builder.Property(item => item.Status).HasConversion<string>().HasMaxLength(30).IsRequired();
++        builder.Property(item => item.FailureReason).HasMaxLength(500);
++
++        builder.HasIndex(item => new { item.Provider, item.ProviderTransactionId }).IsUnique();
++        builder.HasIndex(item => item.PaymentCode);
++        builder.HasIndex(item => item.MatchedBillSplitId);
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs
+new file mode 100644
+index 0000000..f311b84
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Migrations/20260809043000_AddSePayBankHubAutoReconciliation.cs
+@@ -0,0 +1,222 @@
++using BillSplitService.Infrastructure.Persistence;
++using Microsoft.EntityFrameworkCore.Infrastructure;
++using Microsoft.EntityFrameworkCore.Migrations;
++
++#nullable disable
++
++namespace BillSplitService.Infrastructure.Persistence.Migrations;
++
++[DbContext(typeof(BillSplitDbContext))]
++[Migration("20260809043000_AddSePayBankHubAutoReconciliation")]
++public partial class AddSePayBankHubAutoReconciliation : Migration
++{
++    protected override void Up(MigrationBuilder migrationBuilder)
++    {
++        migrationBuilder.AddColumn<Guid>(
++            name: "ReceivingPaymentAccountId",
++            table: "Bills",
++            type: "uuid",
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "ReceivingProvider",
++            table: "Bills",
++            type: "character varying(30)",
++            maxLength: 30,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "ReceivingProviderBankAccountXid",
++            table: "Bills",
++            type: "character varying(100)",
++            maxLength: 100,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "PaymentCode",
++            table: "BillSplits",
++            type: "character varying(32)",
++            maxLength: 32,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "Provider",
++            table: "Payments",
++            type: "character varying(30)",
++            maxLength: 30,
++            nullable: true);
++
++        migrationBuilder.AddColumn<string>(
++            name: "ExternalReference",
++            table: "Payments",
++            type: "character varying(200)",
++            maxLength: 200,
++            nullable: true);
++
++        migrationBuilder.CreateTable(
++            name: "MemberPaymentConnections",
++            columns: table => new
++            {
++                Id = table.Column<Guid>(type: "uuid", nullable: false),
++                MemberId = table.Column<Guid>(type: "uuid", nullable: false),
++                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                ProviderCompanyXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
++                IsActive = table.Column<bool>(type: "boolean", nullable: false),
++                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
++                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
++            },
++            constraints: table =>
++            {
++                table.PrimaryKey("PK_MemberPaymentConnections", x => x.Id);
++                table.ForeignKey(
++                    name: "FK_MemberPaymentConnections_Members_MemberId",
++                    column: x => x.MemberId,
++                    principalTable: "Members",
++                    principalColumn: "Id",
++                    onDelete: ReferentialAction.Restrict);
++            });
++
++        migrationBuilder.CreateTable(
++            name: "MemberPaymentAccounts",
++            columns: table => new
++            {
++                Id = table.Column<Guid>(type: "uuid", nullable: false),
++                MemberId = table.Column<Guid>(type: "uuid", nullable: false),
++                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                ProviderBankAccountXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
++                BankBin = table.Column<string>(type: "character varying(6)", maxLength: 6, nullable: false),
++                BankCode = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                BankName = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
++                AccountNumber = table.Column<string>(type: "character varying(50)", maxLength: 50, nullable: false),
++                AccountName = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
++                Status = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                IsDefault = table.Column<bool>(type: "boolean", nullable: false),
++                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
++                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
++            },
++            constraints: table =>
++            {
++                table.PrimaryKey("PK_MemberPaymentAccounts", x => x.Id);
++                table.ForeignKey(
++                    name: "FK_MemberPaymentAccounts_Members_MemberId",
++                    column: x => x.MemberId,
++                    principalTable: "Members",
++                    principalColumn: "Id",
++                    onDelete: ReferentialAction.Restrict);
++            });
++
++        migrationBuilder.CreateTable(
++            name: "PaymentReconciliations",
++            columns: table => new
++            {
++                Id = table.Column<Guid>(type: "uuid", nullable: false),
++                Provider = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                ProviderTransactionId = table.Column<string>(type: "character varying(150)", maxLength: 150, nullable: false),
++                ProviderBankAccountXid = table.Column<string>(type: "character varying(100)", maxLength: 100, nullable: false),
++                AccountNumber = table.Column<string>(type: "character varying(50)", maxLength: 50, nullable: false),
++                PaymentCode = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: true),
++                TransferType = table.Column<string>(type: "character varying(20)", maxLength: 20, nullable: false),
++                Amount = table.Column<decimal>(type: "numeric(18,2)", precision: 18, scale: 2, nullable: false),
++                Content = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: false),
++                ReferenceCode = table.Column<string>(type: "character varying(200)", maxLength: 200, nullable: true),
++                TransactionAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
++                Status = table.Column<string>(type: "character varying(30)", maxLength: 30, nullable: false),
++                MatchedBillSplitId = table.Column<Guid>(type: "uuid", nullable: true),
++                CreatedPaymentId = table.Column<Guid>(type: "uuid", nullable: true),
++                FailureReason = table.Column<string>(type: "character varying(500)", maxLength: 500, nullable: true),
++                ProcessedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
++                CreatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
++                UpdatedAtUtc = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true)
++            },
++            constraints: table =>
++            {
++                table.PrimaryKey("PK_PaymentReconciliations", x => x.Id);
++            });
++
++        migrationBuilder.CreateIndex(
++            name: "IX_Bills_ReceivingPaymentAccountId",
++            table: "Bills",
++            column: "ReceivingPaymentAccountId");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_Bills_ReceivingProviderBankAccountXid",
++            table: "Bills",
++            column: "ReceivingProviderBankAccountXid");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_BillSplits_PaymentCode",
++            table: "BillSplits",
++            column: "PaymentCode",
++            unique: true);
++
++        migrationBuilder.CreateIndex(
++            name: "IX_Payments_ExternalReference",
++            table: "Payments",
++            column: "ExternalReference",
++            unique: true,
++            filter: "\"ExternalReference\" IS NOT NULL");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_MemberPaymentConnections_MemberId_Provider",
++            table: "MemberPaymentConnections",
++            columns: new[] { "MemberId", "Provider" },
++            unique: true);
++
++        migrationBuilder.CreateIndex(
++            name: "IX_MemberPaymentConnections_ProviderCompanyXid",
++            table: "MemberPaymentConnections",
++            column: "ProviderCompanyXid",
++            unique: true);
++
++        migrationBuilder.CreateIndex(
++            name: "IX_MemberPaymentAccounts_MemberId_IsDefault",
++            table: "MemberPaymentAccounts",
++            columns: new[] { "MemberId", "IsDefault" });
++
++        migrationBuilder.CreateIndex(
++            name: "IX_MemberPaymentAccounts_MemberId_Provider_ProviderBankAccountXid",
++            table: "MemberPaymentAccounts",
++            columns: new[] { "MemberId", "Provider", "ProviderBankAccountXid" },
++            unique: true);
++
++        migrationBuilder.CreateIndex(
++            name: "IX_MemberPaymentAccounts_ProviderBankAccountXid",
++            table: "MemberPaymentAccounts",
++            column: "ProviderBankAccountXid");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_PaymentReconciliations_MatchedBillSplitId",
++            table: "PaymentReconciliations",
++            column: "MatchedBillSplitId");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_PaymentReconciliations_PaymentCode",
++            table: "PaymentReconciliations",
++            column: "PaymentCode");
++
++        migrationBuilder.CreateIndex(
++            name: "IX_PaymentReconciliations_Provider_ProviderTransactionId",
++            table: "PaymentReconciliations",
++            columns: new[] { "Provider", "ProviderTransactionId" },
++            unique: true);
++    }
++
++    protected override void Down(MigrationBuilder migrationBuilder)
++    {
++        migrationBuilder.DropTable(name: "MemberPaymentConnections");
++        migrationBuilder.DropTable(name: "MemberPaymentAccounts");
++        migrationBuilder.DropTable(name: "PaymentReconciliations");
++
++        migrationBuilder.DropIndex(name: "IX_Bills_ReceivingPaymentAccountId", table: "Bills");
++        migrationBuilder.DropIndex(name: "IX_Bills_ReceivingProviderBankAccountXid", table: "Bills");
++        migrationBuilder.DropIndex(name: "IX_BillSplits_PaymentCode", table: "BillSplits");
++        migrationBuilder.DropIndex(name: "IX_Payments_ExternalReference", table: "Payments");
++
++        migrationBuilder.DropColumn(name: "ReceivingPaymentAccountId", table: "Bills");
++        migrationBuilder.DropColumn(name: "ReceivingProvider", table: "Bills");
++        migrationBuilder.DropColumn(name: "ReceivingProviderBankAccountXid", table: "Bills");
++        migrationBuilder.DropColumn(name: "PaymentCode", table: "BillSplits");
++        migrationBuilder.DropColumn(name: "Provider", table: "Payments");
++        migrationBuilder.DropColumn(name: "ExternalReference", table: "Payments");
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+index 0b7388f..73aaedf 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Migrations/BillSplitDbContextModelSnapshot.cs
+@@ -127,6 +127,17 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                         .HasMaxLength(150)
+                         .HasColumnType("character varying(150)");
+ 
++                    b.Property<Guid?>("ReceivingPaymentAccountId")
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("ReceivingProvider")
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<string>("ReceivingProviderBankAccountXid")
++                        .HasMaxLength(100)
++                        .HasColumnType("character varying(100)");
++
+                     b.Property<DateTimeOffset?>("PublishedAtUtc")
+                         .HasColumnType("timestamp with time zone");
+ 
+@@ -157,6 +168,10 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+ 
+                     b.HasIndex("ExpenseGroupId");
+ 
++                    b.HasIndex("ReceivingPaymentAccountId");
++
++                    b.HasIndex("ReceivingProviderBankAccountXid");
++
+                     b.ToTable("Bills", (string)null);
+                 });
+ 
+@@ -191,6 +206,10 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<DateTimeOffset?>("PaidAtUtc")
+                         .HasColumnType("timestamp with time zone");
+ 
++                    b.Property<string>("PaymentCode")
++                        .HasMaxLength(32)
++                        .HasColumnType("character varying(32)");
++
+                     b.Property<int>("ReminderCount")
+                         .HasColumnType("integer");
+ 
+@@ -203,6 +222,9 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+ 
+                     b.HasIndex("MemberId");
+ 
++                    b.HasIndex("PaymentCode")
++                        .IsUnique();
++
+                     b.HasIndex("BillId", "MemberId")
+                         .IsUnique();
+ 
+@@ -380,6 +402,202 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.ToTable("Members", (string)null);
+                 });
+ 
++            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentAccount", b =>
++                {
++                    b.Property<Guid>("Id")
++                        .ValueGeneratedOnAdd()
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("AccountName")
++                        .IsRequired()
++                        .HasMaxLength(150)
++                        .HasColumnType("character varying(150)");
++
++                    b.Property<string>("AccountNumber")
++                        .IsRequired()
++                        .HasMaxLength(50)
++                        .HasColumnType("character varying(50)");
++
++                    b.Property<string>("BankBin")
++                        .IsRequired()
++                        .HasMaxLength(6)
++                        .HasColumnType("character varying(6)");
++
++                    b.Property<string>("BankCode")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<string>("BankName")
++                        .IsRequired()
++                        .HasMaxLength(150)
++                        .HasColumnType("character varying(150)");
++
++                    b.Property<DateTimeOffset>("CreatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.Property<bool>("IsDefault")
++                        .HasColumnType("boolean");
++
++                    b.Property<Guid>("MemberId")
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("Provider")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<string>("ProviderBankAccountXid")
++                        .IsRequired()
++                        .HasMaxLength(100)
++                        .HasColumnType("character varying(100)");
++
++                    b.Property<string>("Status")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.HasKey("Id");
++
++                    b.HasIndex("MemberId", "IsDefault");
++
++                    b.HasIndex("ProviderBankAccountXid");
++
++                    b.HasIndex("MemberId", "Provider", "ProviderBankAccountXid")
++                        .IsUnique();
++
++                    b.ToTable("MemberPaymentAccounts", (string)null);
++                });
++
++            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentConnection", b =>
++                {
++                    b.Property<Guid>("Id")
++                        .ValueGeneratedOnAdd()
++                        .HasColumnType("uuid");
++
++                    b.Property<DateTimeOffset>("CreatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.Property<bool>("IsActive")
++                        .HasColumnType("boolean");
++
++                    b.Property<Guid>("MemberId")
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("Provider")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<string>("ProviderCompanyXid")
++                        .IsRequired()
++                        .HasMaxLength(100)
++                        .HasColumnType("character varying(100)");
++
++                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.HasKey("Id");
++
++                    b.HasIndex("ProviderCompanyXid")
++                        .IsUnique();
++
++                    b.HasIndex("MemberId", "Provider")
++                        .IsUnique();
++
++                    b.ToTable("MemberPaymentConnections", (string)null);
++                });
++
++            modelBuilder.Entity("BillSplitService.Domain.Entities.PaymentReconciliation", b =>
++                {
++                    b.Property<Guid>("Id")
++                        .ValueGeneratedOnAdd()
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("AccountNumber")
++                        .IsRequired()
++                        .HasMaxLength(50)
++                        .HasColumnType("character varying(50)");
++
++                    b.Property<decimal>("Amount")
++                        .HasPrecision(18, 2)
++                        .HasColumnType("numeric(18,2)");
++
++                    b.Property<string>("Content")
++                        .IsRequired()
++                        .HasMaxLength(1000)
++                        .HasColumnType("character varying(1000)");
++
++                    b.Property<DateTimeOffset>("CreatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.Property<Guid?>("CreatedPaymentId")
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("FailureReason")
++                        .HasMaxLength(500)
++                        .HasColumnType("character varying(500)");
++
++                    b.Property<Guid?>("MatchedBillSplitId")
++                        .HasColumnType("uuid");
++
++                    b.Property<string>("PaymentCode")
++                        .HasMaxLength(32)
++                        .HasColumnType("character varying(32)");
++
++                    b.Property<DateTimeOffset?>("ProcessedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.Property<string>("Provider")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<string>("ProviderBankAccountXid")
++                        .IsRequired()
++                        .HasMaxLength(100)
++                        .HasColumnType("character varying(100)");
++
++                    b.Property<string>("ProviderTransactionId")
++                        .IsRequired()
++                        .HasMaxLength(150)
++                        .HasColumnType("character varying(150)");
++
++                    b.Property<string>("ReferenceCode")
++                        .HasMaxLength(200)
++                        .HasColumnType("character varying(200)");
++
++                    b.Property<string>("Status")
++                        .IsRequired()
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
++                    b.Property<DateTimeOffset>("TransactionAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.Property<string>("TransferType")
++                        .IsRequired()
++                        .HasMaxLength(20)
++                        .HasColumnType("character varying(20)");
++
++                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
++                        .HasColumnType("timestamp with time zone");
++
++                    b.HasKey("Id");
++
++                    b.HasIndex("MatchedBillSplitId");
++
++                    b.HasIndex("PaymentCode");
++
++                    b.HasIndex("Provider", "ProviderTransactionId")
++                        .IsUnique();
++
++                    b.ToTable("PaymentReconciliations", (string)null);
++                });
++
+             modelBuilder.Entity("BillSplitService.Domain.Entities.Payment", b =>
+                 {
+                     b.Property<Guid>("Id")
+@@ -396,6 +614,10 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<Guid?>("ConfirmedByMemberId")
+                         .HasColumnType("uuid");
+ 
++                    b.Property<string>("ExternalReference")
++                        .HasMaxLength(200)
++                        .HasColumnType("character varying(200)");
++
+                     b.Property<string>("Method")
+                         .IsRequired()
+                         .HasMaxLength(50)
+@@ -411,10 +633,18 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Property<Guid>("PaidByMemberId")
+                         .HasColumnType("uuid");
+ 
++                    b.Property<string>("Provider")
++                        .HasMaxLength(30)
++                        .HasColumnType("character varying(30)");
++
+                     b.HasKey("Id");
+ 
+                     b.HasIndex("BillSplitId");
+ 
++                    b.HasIndex("ExternalReference")
++                        .IsUnique()
++                        .HasFilter("\"ExternalReference\" IS NOT NULL");
++
+                     b.HasIndex("PaidByMemberId");
+ 
+                     b.ToTable("Payments", (string)null);
+@@ -529,6 +759,24 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
+                     b.Navigation("Member");
+                 });
+ 
++            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentAccount", b =>
++                {
++                    b.HasOne("BillSplitService.Domain.Entities.Member", null)
++                        .WithMany()
++                        .HasForeignKey("MemberId")
++                        .OnDelete(DeleteBehavior.Restrict)
++                        .IsRequired();
++                });
++
++            modelBuilder.Entity("BillSplitService.Domain.Entities.MemberPaymentConnection", b =>
++                {
++                    b.HasOne("BillSplitService.Domain.Entities.Member", null)
++                        .WithMany()
++                        .HasForeignKey("MemberId")
++                        .OnDelete(DeleteBehavior.Restrict)
++                        .IsRequired();
++                });
++
+             modelBuilder.Entity("BillSplitService.Domain.Entities.Payment", b =>
+                 {
+                     b.HasOne("BillSplitService.Domain.Entities.BillSplit", "BillSplit")
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Repositories/BillRepository.cs b/src/BillSplitService.Infrastructure/Persistence/Repositories/BillRepository.cs
+index 5ff72cb..58b0e65 100644
+--- a/src/BillSplitService.Infrastructure/Persistence/Repositories/BillRepository.cs
++++ b/src/BillSplitService.Infrastructure/Persistence/Repositories/BillRepository.cs
+@@ -19,6 +19,25 @@ internal sealed class BillRepository(BillSplitDbContext dbContext)
+             .ThenInclude(split => split.Member)
+             .SingleOrDefaultAsync(bill => bill.Id == id, cancellationToken);
+ 
++
++    public Task<Bill?> GetByPaymentCodeAsync(
++        string paymentCode,
++        CancellationToken cancellationToken = default) =>
++        DbContext.Bills
++            .AsSplitQuery()
++            .Include(bill => bill.Splits)
++            .ThenInclude(split => split.Payments)
++            .SingleOrDefaultAsync(
++                bill => bill.Splits.Any(split => split.PaymentCode == paymentCode),
++                cancellationToken);
++
++    public Task<bool> PaymentCodeExistsAsync(
++        string paymentCode,
++        CancellationToken cancellationToken = default) =>
++        DbContext.BillSplits.AnyAsync(
++            split => split.PaymentCode == paymentCode,
++            cancellationToken);
++
+     public Task<Bill?> GetDetailsAsync(
+         Guid id,
+         CancellationToken cancellationToken = default) =>
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentAccountRepository.cs b/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentAccountRepository.cs
+new file mode 100644
+index 0000000..93940f8
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentAccountRepository.cs
+@@ -0,0 +1,72 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Domain.Entities;
++using BillSplitService.Domain.Enums;
++using Microsoft.EntityFrameworkCore;
++
++namespace BillSplitService.Infrastructure.Persistence.Repositories;
++
++internal sealed class MemberPaymentAccountRepository(BillSplitDbContext dbContext)
++    : Repository<MemberPaymentAccount>(dbContext), IMemberPaymentAccountRepository
++{
++    public async Task<IReadOnlyCollection<MemberPaymentAccount>> ListByMemberIdAsync(
++        Guid memberId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default)
++    {
++        IQueryable<MemberPaymentAccount> query = DbContext.MemberPaymentAccounts
++            .Where(account => account.MemberId == memberId);
++        if (!forUpdate)
++        {
++            query = query.AsNoTracking();
++        }
++
++        return await query.ToArrayAsync(cancellationToken);
++    }
++
++    public Task<MemberPaymentAccount?> GetByProviderAccountXidAsync(
++        Guid memberId,
++        string provider,
++        string providerBankAccountXid,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default)
++    {
++        IQueryable<MemberPaymentAccount> query = DbContext.MemberPaymentAccounts;
++        if (!forUpdate)
++        {
++            query = query.AsNoTracking();
++        }
++
++        return query.SingleOrDefaultAsync(
++            account => account.MemberId == memberId &&
++                       account.Provider == provider &&
++                       account.ProviderBankAccountXid == providerBankAccountXid,
++            cancellationToken);
++    }
++
++    public Task<MemberPaymentAccount?> GetDefaultConnectedAsync(
++        Guid memberId,
++        CancellationToken cancellationToken = default) =>
++        DbContext.MemberPaymentAccounts
++            .SingleOrDefaultAsync(
++                account => account.MemberId == memberId &&
++                           account.IsDefault &&
++                           account.Status == PaymentAccountStatus.Connected,
++                cancellationToken);
++
++    public Task<MemberPaymentAccount?> GetOwnedByIdAsync(
++        Guid memberId,
++        Guid paymentAccountId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default)
++    {
++        IQueryable<MemberPaymentAccount> query = DbContext.MemberPaymentAccounts;
++        if (!forUpdate)
++        {
++            query = query.AsNoTracking();
++        }
++
++        return query.SingleOrDefaultAsync(
++            account => account.Id == paymentAccountId && account.MemberId == memberId,
++            cancellationToken);
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentConnectionRepository.cs b/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentConnectionRepository.cs
+new file mode 100644
+index 0000000..ebb7e0e
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Repositories/MemberPaymentConnectionRepository.cs
+@@ -0,0 +1,25 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Domain.Entities;
++using Microsoft.EntityFrameworkCore;
++
++namespace BillSplitService.Infrastructure.Persistence.Repositories;
++
++internal sealed class MemberPaymentConnectionRepository(BillSplitDbContext dbContext)
++    : Repository<MemberPaymentConnection>(dbContext), IMemberPaymentConnectionRepository
++{
++    public Task<MemberPaymentConnection?> GetByMemberIdAsync(
++        Guid memberId,
++        bool forUpdate = false,
++        CancellationToken cancellationToken = default)
++    {
++        IQueryable<MemberPaymentConnection> query = DbContext.MemberPaymentConnections;
++        if (!forUpdate)
++        {
++            query = query.AsNoTracking();
++        }
++
++        return query.SingleOrDefaultAsync(
++            connection => connection.MemberId == memberId && connection.Provider == "SePay",
++            cancellationToken);
++    }
++}
+diff --git a/src/BillSplitService.Infrastructure/Persistence/Repositories/PaymentReconciliationRepository.cs b/src/BillSplitService.Infrastructure/Persistence/Repositories/PaymentReconciliationRepository.cs
+new file mode 100644
+index 0000000..da3bbf8
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/Persistence/Repositories/PaymentReconciliationRepository.cs
+@@ -0,0 +1,17 @@
++using BillSplitService.Application.Abstractions.Persistence;
++using BillSplitService.Domain.Entities;
++using Microsoft.EntityFrameworkCore;
++
++namespace BillSplitService.Infrastructure.Persistence.Repositories;
++
++internal sealed class PaymentReconciliationRepository(BillSplitDbContext dbContext)
++    : Repository<PaymentReconciliation>(dbContext), IPaymentReconciliationRepository
++{
++    public Task<bool> ExistsByProviderTransactionIdAsync(
++        string provider,
++        string providerTransactionId,
++        CancellationToken cancellationToken = default) =>
++        DbContext.PaymentReconciliations.AnyAsync(
++            item => item.Provider == provider && item.ProviderTransactionId == providerTransactionId,
++            cancellationToken);
++}
+diff --git a/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs b/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
+new file mode 100644
+index 0000000..2d81488
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
+@@ -0,0 +1,287 @@
++using System.Net;
++using System.Net.Http.Headers;
++using System.Net.Http.Json;
++using System.Text;
++using System.Text.Json;
++using System.Text.Json.Serialization;
++using BillSplitService.Application.Abstractions.Services;
++using Microsoft.Extensions.Configuration;
++
++namespace BillSplitService.Infrastructure.SePay;
++
++internal sealed class SePayBankHubService(
++    HttpClient httpClient,
++    IConfiguration configuration) : ISePayBankHubService
++{
++    private readonly SemaphoreSlim tokenLock = new(1, 1);
++    private string? accessToken;
++    private DateTimeOffset accessTokenExpiresAtUtc;
++
++    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
++    {
++        PropertyNameCaseInsensitive = true
++    };
++
++    public async Task<string> CreateCompanyAsync(
++        string fullName,
++        CancellationToken cancellationToken = default)
++    {
++        HttpResponseMessage response = await SendAuthenticatedAsync(
++            () => new HttpRequestMessage(HttpMethod.Post, "v1/company/create")
++            {
++                Content = JsonContent.Create(new
++                {
++                    full_name = fullName,
++                    status = "Active"
++                })
++            },
++            cancellationToken);
++
++        CompanyCreateResponse? payload = await ReadSuccessAsync<CompanyCreateResponse>(response, cancellationToken);
++        if (string.IsNullOrWhiteSpace(payload?.Data?.Xid))
++        {
++            throw new InvalidOperationException("SePay Bank Hub did not return a company XID.");
++        }
++
++        return payload.Data.Xid;
++    }
++
++    public async Task ConfigureCompanyForPaymentsAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default)
++    {
++        HttpResponseMessage response = await SendAuthenticatedAsync(
++            () => new HttpRequestMessage(HttpMethod.Post, $"v1/company/edit/{Uri.EscapeDataString(companyXid)}")
++            {
++                Content = JsonContent.Create(new
++                {
++                    status = "Active",
++                    payment_code = "on",
++                    payment_code_prefix = "SL",
++                    payment_code_suffix_from = 8,
++                    payment_code_suffix_to = 8,
++                    payment_code_suffix_character_type = "NumberOnly",
++                    transaction_amount = "Unlimited"
++                })
++            },
++            cancellationToken);
++
++        await EnsureSuccessAsync(response, cancellationToken);
++    }
++
++    public async Task<SePayHostedLink> CreateBankLinkAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default)
++    {
++        string redirectUri = configuration["SePay:CompletionRedirectUri"]?.Trim()
++            ?? throw new InvalidOperationException("SePay:CompletionRedirectUri is not configured.");
++
++        HttpResponseMessage response = await SendAuthenticatedAsync(
++            () => new HttpRequestMessage(HttpMethod.Post, "v1/link-token/create")
++            {
++                Content = JsonContent.Create(new
++                {
++                    company_xid = companyXid,
++                    purpose = "LINK_BANK_ACCOUNT",
++                    completion_redirect_uri = redirectUri,
++                    is_mobile_app = 0,
++                    language = "vi"
++                })
++            },
++            cancellationToken);
++
++        LinkTokenResponse? payload = await ReadSuccessAsync<LinkTokenResponse>(response, cancellationToken);
++        if (payload is null ||
++            string.IsNullOrWhiteSpace(payload.HostedLinkUrl) ||
++            string.IsNullOrWhiteSpace(payload.LinkToken))
++        {
++            throw new InvalidOperationException("SePay Bank Hub did not return a hosted link.");
++        }
++
++        DateTimeOffset? expiresAtUtc = TryParseDateTime(payload.ExpiresAt);
++        return new SePayHostedLink(
++            payload.Xid ?? string.Empty,
++            payload.HostedLinkUrl,
++            payload.LinkToken,
++            expiresAtUtc);
++    }
++
++    public async Task<IReadOnlyCollection<SePayBankAccountInfo>> ListBankAccountsAsync(
++        string companyXid,
++        CancellationToken cancellationToken = default)
++    {
++        string path = $"v1/bank-account?company_xid={Uri.EscapeDataString(companyXid)}&page=1&per_page=100";
++        HttpResponseMessage response = await SendAuthenticatedAsync(
++            () => new HttpRequestMessage(HttpMethod.Get, path),
++            cancellationToken);
++
++        BankAccountListResponse? payload = await ReadSuccessAsync<BankAccountListResponse>(response, cancellationToken);
++        return payload?.Data?
++            .Where(item =>
++                !string.IsNullOrWhiteSpace(item.Xid) &&
++                !string.IsNullOrWhiteSpace(item.CompanyXid) &&
++                !string.IsNullOrWhiteSpace(item.BrandName) &&
++                !string.IsNullOrWhiteSpace(item.AccountNumber) &&
++                !string.IsNullOrWhiteSpace(item.AccountHolderName))
++            .Select(item => new SePayBankAccountInfo(
++                item.Xid!,
++                item.CompanyXid!,
++                item.BrandName!,
++                item.AccountHolderName!,
++                item.AccountNumber!,
++                item.AccountType ?? "individual",
++                IsTruthy(item.Active)))
++            .ToArray() ?? [];
++    }
++
++    private async Task<HttpResponseMessage> SendAuthenticatedAsync(
++        Func<HttpRequestMessage> requestFactory,
++        CancellationToken cancellationToken)
++    {
++        string token = await GetAccessTokenAsync(cancellationToken);
++        HttpResponseMessage response = await SendWithTokenAsync(requestFactory(), token, cancellationToken);
++        if (response.StatusCode != HttpStatusCode.Unauthorized)
++        {
++            return response;
++        }
++
++        response.Dispose();
++        InvalidateAccessToken();
++        token = await GetAccessTokenAsync(cancellationToken);
++        return await SendWithTokenAsync(requestFactory(), token, cancellationToken);
++    }
++
++    private async Task<HttpResponseMessage> SendWithTokenAsync(
++        HttpRequestMessage request,
++        string token,
++        CancellationToken cancellationToken)
++    {
++        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
++        return await httpClient.SendAsync(request, cancellationToken);
++    }
++
++    private async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
++    {
++        if (!string.IsNullOrWhiteSpace(accessToken) &&
++            accessTokenExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(30))
++        {
++            return accessToken;
++        }
++
++        await tokenLock.WaitAsync(cancellationToken);
++        try
++        {
++            if (!string.IsNullOrWhiteSpace(accessToken) &&
++                accessTokenExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(30))
++            {
++                return accessToken;
++            }
++
++            string clientId = configuration["SePay:ClientId"]?.Trim()
++                ?? throw new InvalidOperationException("SePay:ClientId is not configured.");
++            string clientSecret = configuration["SePay:ClientSecret"]?.Trim()
++                ?? throw new InvalidOperationException("SePay:ClientSecret is not configured.");
++
++            string basic = Convert.ToBase64String(
++                Encoding.UTF8.GetBytes($"{clientId}:{clientSecret}"));
++
++            using var request = new HttpRequestMessage(HttpMethod.Post, "v1/token");
++            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
++
++            using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
++            TokenResponse? payload = await ReadSuccessAsync<TokenResponse>(response, cancellationToken);
++            if (payload is null || string.IsNullOrWhiteSpace(payload.AccessToken) || payload.Ttl <= 0)
++            {
++                throw new InvalidOperationException("SePay Bank Hub returned an invalid access token response.");
++            }
++
++            accessToken = payload.AccessToken;
++            accessTokenExpiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(payload.Ttl);
++            return accessToken;
++        }
++        finally
++        {
++            tokenLock.Release();
++        }
++    }
++
++    private void InvalidateAccessToken()
++    {
++        accessToken = null;
++        accessTokenExpiresAtUtc = default;
++    }
++
++    private static async Task<T?> ReadSuccessAsync<T>(
++        HttpResponseMessage response,
++        CancellationToken cancellationToken)
++    {
++        await EnsureSuccessAsync(response, cancellationToken);
++        return await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken);
++    }
++
++    private static async Task EnsureSuccessAsync(
++        HttpResponseMessage response,
++        CancellationToken cancellationToken)
++    {
++        if (response.IsSuccessStatusCode)
++        {
++            return;
++        }
++
++        string body = await response.Content.ReadAsStringAsync(cancellationToken);
++        if (body.Length > 1000)
++        {
++            body = body[..1000];
++        }
++
++        throw new InvalidOperationException(
++            $"SePay Bank Hub returned HTTP {(int)response.StatusCode}. {body}".Trim());
++    }
++
++    private static bool IsTruthy(string? value) =>
++        string.Equals(value, "1", StringComparison.OrdinalIgnoreCase) ||
++        string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ||
++        string.Equals(value, "active", StringComparison.OrdinalIgnoreCase);
++
++    private static DateTimeOffset? TryParseDateTime(string? value)
++    {
++        if (DateTimeOffset.TryParse(value, out DateTimeOffset parsed))
++        {
++            return parsed.ToUniversalTime();
++        }
++
++        return null;
++    }
++
++    private sealed record TokenResponse(
++        [property: JsonPropertyName("code")] int Code,
++        [property: JsonPropertyName("access_token")] string? AccessToken,
++        [property: JsonPropertyName("ttl")] int Ttl);
++
++    private sealed record CompanyCreateResponse(
++        [property: JsonPropertyName("code")] int Code,
++        [property: JsonPropertyName("message")] string? Message,
++        [property: JsonPropertyName("data")] CompanyData? Data);
++
++    private sealed record CompanyData(
++        [property: JsonPropertyName("xid")] string? Xid,
++        [property: JsonPropertyName("full_name")] string? FullName);
++
++    private sealed record LinkTokenResponse(
++        [property: JsonPropertyName("xid")] string? Xid,
++        [property: JsonPropertyName("hosted_link_url")] string? HostedLinkUrl,
++        [property: JsonPropertyName("link_token")] string? LinkToken,
++        [property: JsonPropertyName("expires_at")] string? ExpiresAt);
++
++    private sealed record BankAccountListResponse(
++        [property: JsonPropertyName("data")] IReadOnlyCollection<BankAccountItem>? Data);
++
++    private sealed record BankAccountItem(
++        [property: JsonPropertyName("xid")] string? Xid,
++        [property: JsonPropertyName("company_xid")] string? CompanyXid,
++        [property: JsonPropertyName("brand_name")] string? BrandName,
++        [property: JsonPropertyName("account_holder_name")] string? AccountHolderName,
++        [property: JsonPropertyName("account_number")] string? AccountNumber,
++        [property: JsonPropertyName("account_type")] string? AccountType,
++        [property: JsonPropertyName("active")] string? Active);
++}
+diff --git a/src/BillSplitService.Infrastructure/SePay/SePayIpnAuthenticator.cs b/src/BillSplitService.Infrastructure/SePay/SePayIpnAuthenticator.cs
+new file mode 100644
+index 0000000..ea201db
+--- /dev/null
++++ b/src/BillSplitService.Infrastructure/SePay/SePayIpnAuthenticator.cs
+@@ -0,0 +1,30 @@
++using System.Security.Cryptography;
++using System.Text;
++using BillSplitService.Application.Abstractions.Services;
++using Microsoft.Extensions.Configuration;
++
++namespace BillSplitService.Infrastructure.SePay;
++
++internal sealed class SePayIpnAuthenticator(IConfiguration configuration) : ISePayIpnAuthenticator
++{
++    public bool IsValid(string? authorizationHeader)
++    {
++        string? apiKey = configuration["SePay:IpnApiKey"]?.Trim();
++        if (string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(authorizationHeader))
++        {
++            return false;
++        }
++
++        const string prefix = "Apikey ";
++        if (!authorizationHeader.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
++        {
++            return false;
++        }
++
++        string supplied = authorizationHeader[prefix.Length..].Trim();
++        byte[] expectedBytes = Encoding.UTF8.GetBytes(apiKey);
++        byte[] suppliedBytes = Encoding.UTF8.GetBytes(supplied);
++        return expectedBytes.Length == suppliedBytes.Length &&
++               CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes);
++    }
++}
+diff --git a/tests/BillSplitService.UnitTests/SePayPaymentDomainTests.cs b/tests/BillSplitService.UnitTests/SePayPaymentDomainTests.cs
+new file mode 100644
+index 0000000..b16a03a
+--- /dev/null
++++ b/tests/BillSplitService.UnitTests/SePayPaymentDomainTests.cs
+@@ -0,0 +1,44 @@
++using System.Text.RegularExpressions;
++using BillSplitService.Application.Services;
++using BillSplitService.Domain.Entities;
++
++namespace BillSplitService.UnitTests;
++
++public sealed class SePayPaymentDomainTests
++{
++    [Fact]
++    public void PaymentCodeGenerator_GeneratesSePayCompatibleCode()
++    {
++        var generator = new PaymentCodeGenerator();
++
++        string code = generator.Generate();
++
++        Assert.Matches(new Regex("^SL[0-9]{8}$"), code);
++    }
++
++    [Fact]
++    public void ConfigureConnectedPaymentDestination_SnapshotsProviderAndBankAccount()
++    {
++        var bill = new Bill(
++            "Shared bill",
++            100_000m,
++            "VND",
++            Guid.NewGuid());
++        Guid paymentAccountId = Guid.NewGuid();
++
++        bill.ConfigureConnectedPaymentDestination(
++            paymentAccountId,
++            "SePay",
++            "bank-account-xid",
++            "970436",
++            "Vietcombank",
++            "1027464105",
++            "NGUYEN VAN A");
++
++        Assert.Equal(paymentAccountId, bill.ReceivingPaymentAccountId);
++        Assert.Equal("SePay", bill.ReceivingProvider);
++        Assert.Equal("bank-account-xid", bill.ReceivingProviderBankAccountXid);
++        Assert.Equal("970436", bill.PaymentBankBin);
++        Assert.Equal("1027464105", bill.PaymentAccountNumber);
++    }
++}

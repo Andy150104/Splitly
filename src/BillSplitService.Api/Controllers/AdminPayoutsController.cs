@@ -1,0 +1,43 @@
+using BillSplitService.Api.Authentication;
+using BillSplitService.Api.Authorization;
+using BillSplitService.Api.Responses;
+using BillSplitService.Application.Features.Admin.ListReviewRequiredPayouts;
+using BillSplitService.Application.Features.Admin.ManualResolvePayout;
+using BillSplitService.Application.Features.Admin.RetryPayout;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace BillSplitService.Api.Controllers;
+
+[Authorize(Policy = AuthorizationConstants.AdministratorPolicy)]
+[Route("api/admin/payouts")]
+public sealed class AdminPayoutsController(
+    ListReviewRequiredPayoutsHandler listHandler,
+    RetryPayoutHandler retryHandler,
+    ManualResolvePayoutHandler manualResolveHandler) : AbstractApiAsyncController
+{
+    [HttpGet("review-required")]
+    public Task<ActionResult<ApiResponse<IReadOnlyCollection<ListReviewRequiredPayoutsHandler.Item>>>> ListReviewRequiredAsync(
+        CancellationToken cancellationToken) =>
+        HandleResultAsync(
+            listHandler.HandleAsync,
+            cancellationToken);
+
+    [HttpPost("{id:guid}/retry")]
+    public Task<ActionResult<ApiResponse<bool>>> RetryAsync(
+        Guid id,
+        [FromBody] RetryPayoutHandler.Request? request,
+        CancellationToken cancellationToken) =>
+        HandleResultAsync(
+            token => retryHandler.HandleAsync(id, request, token),
+            cancellationToken);
+
+    [HttpPost("{id:guid}/manual-resolve")]
+    public Task<ActionResult<ApiResponse<bool>>> ManualResolveAsync(
+        Guid id,
+        [FromBody] ManualResolvePayoutHandler.Request request,
+        CancellationToken cancellationToken) =>
+        HandleResultAsync(
+            token => manualResolveHandler.HandleAsync(User.GetRequiredMemberId(), id, request, token),
+            cancellationToken);
+}

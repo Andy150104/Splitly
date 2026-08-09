@@ -56,6 +56,11 @@ public static class DatabaseSeeder
         }
 
         bill.SetSplits(members.Skip(1).Select(member => (member.Id, 50000m)));
+        bill.ConfigureVietQrPaymentDestination(
+            "970415",
+            "VietinBank",
+            "113366668888",
+            "SYSTEM ADMINISTRATOR");
         bill.Publish(SeededAtUtc);
 
         var firstPaidSplit = bill.Splits.Single(split => split.MemberId == members[1].Id);
@@ -101,14 +106,14 @@ public static class DatabaseSeeder
             new EmailJob(
                 members[3].Email,
                 EmailJobType.PaymentReminder,
-                nameof(Bill),
-                bill.Id,
+                nameof(BillSplit),
+                bill.Splits.Single(split => split.MemberId == members[3].Id).Id,
                 SeededAtUtc.AddMinutes(20)),
             CreateFailedEmailJob(
                 members[4].Email,
                 EmailJobType.PaymentRequest,
-                nameof(Bill),
-                bill.Id,
+                nameof(BillSplit),
+                bill.Splits.Single(split => split.MemberId == members[4].Id).Id,
                 SeededAtUtc.AddMinutes(25))
         };
 

@@ -1,0 +1,39 @@
+--- a/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
++++ b/src/BillSplitService.Infrastructure/SePay/SePayBankHubService.cs
+@@ -73,20 +73,26 @@
+         string companyXid,
+         CancellationToken cancellationToken = default)
+     {
+-        string redirectUri = configuration["SePay:CompletionRedirectUri"]?.Trim()
+-            ?? throw new InvalidOperationException("SePay:CompletionRedirectUri is not configured.");
++        string? redirectUri = configuration["SePay:CompletionRedirectUri"]?.Trim();
++
++        // Keep the sandbox request minimal. SePay documents completion_redirect_uri,
++        // is_mobile_app and language as optional for LINK_BANK_ACCOUNT. In particular,
++        // avoid sending localhost/private redirect URLs through an upstream WAF.
++        var requestBody = new Dictionary<string, object>
++        {
++            ["company_xid"] = companyXid,
++            ["purpose"] = "LINK_BANK_ACCOUNT"
++        };
++
++        if (!string.IsNullOrWhiteSpace(redirectUri))
++        {
++            requestBody["completion_redirect_uri"] = redirectUri;
++        }
+ 
+         HttpResponseMessage response = await SendAuthenticatedAsync(
+             () => new HttpRequestMessage(HttpMethod.Post, "v1/link-token/create")
+             {
+-                Content = JsonContent.Create(new
+-                {
+-                    company_xid = companyXid,
+-                    purpose = "LINK_BANK_ACCOUNT",
+-                    completion_redirect_uri = redirectUri,
+-                    is_mobile_app = 0,
+-                    language = "vi"
+-                })
++                Content = JsonContent.Create(requestBody)
+             },
+             cancellationToken);
+ 

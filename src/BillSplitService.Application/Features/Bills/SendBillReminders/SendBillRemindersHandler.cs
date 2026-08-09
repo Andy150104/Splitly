@@ -42,7 +42,7 @@ public sealed class SendBillRemindersHandler(
         foreach (var split in targets)
         {
             split.MarkReminderSent(now);
-            await emailJobRepository.AddAsync(new EmailJob(split.EmailSnapshot, EmailJobType.PaymentReminder, nameof(Bill), bill.Id, now), cancellationToken);
+            await emailJobRepository.AddAsync(new EmailJob(split.EmailSnapshot, EmailJobType.PaymentReminder, nameof(BillSplit), split.Id, now), cancellationToken);
         }
 
         await auditRepository.AddAsync(new AuditLog(actorMemberId, "BillRemindersRequested", nameof(Bill), bill.Id, now, newValue: string.Join(',', targets.Select(split => split.MemberId))), cancellationToken);

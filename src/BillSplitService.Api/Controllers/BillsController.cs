@@ -4,6 +4,7 @@ using BillSplitService.Api.Authentication;
 using BillSplitService.Api.Responses;
 using BillSplitService.Application.Features.Bills.AddBillMembers;
 using BillSplitService.Application.Features.Bills.CalculateBill;
+using BillSplitService.Application.Features.Bills.ConfigureVietQrPayment;
 using BillSplitService.Application.Features.Bills.CancelBill;
 using BillSplitService.Application.Features.Bills.CreateBill;
 using BillSplitService.Application.Features.Bills.GetBill;
@@ -29,6 +30,7 @@ public sealed class BillsController(
     AddBillMembersHandler addBillMembersHandler,
     RemoveBillMemberHandler removeBillMemberHandler,
     CalculateBillHandler calculateBillHandler,
+    ConfigureVietQrPaymentHandler configureVietQrPaymentHandler,
     PublishBillHandler publishBillHandler,
     ListBillsHandler listBillsHandler,
     GetBillHandler getBillHandler,
@@ -144,6 +146,29 @@ public sealed class BillsController(
             cancellationToken);
 
     /// <summary>
+    /// Configures the bank account that will receive VietQR payments for this bill.
+    /// </summary>
+    /// <remarks>
+    /// Only the bill owner can configure it, and only while the bill is Draft.
+    /// Each member will receive a VietQR containing their own remaining split amount.
+    /// </remarks>
+    [HttpPut("{billId:guid}/vietqr-payment")]
+    public Task<ActionResult<ApiResponse<ConfigureVietQrPaymentHandler.Response>>> ConfigureVietQrPaymentAsync(
+        Guid billId,
+        ConfigureVietQrPaymentRequest request,
+        CancellationToken cancellationToken) =>
+        HandleResultAsync(
+            token => configureVietQrPaymentHandler.HandleAsync(
+                User.GetRequiredMemberId(),
+                billId,
+                request.BankBin,
+                request.BankName,
+                request.AccountNumber,
+                request.AccountName,
+                token),
+            cancellationToken);
+
+    /// <summary>
     /// Publishes a bill and starts payment tracking.
     /// </summary>
     /// <remarks>
@@ -151,8 +176,11 @@ public sealed class BillsController(
     /// whose total equals the bill total.
     /// </remarks>
     [HttpPost("{billId:guid}/publish")]
-    public Task<ActionResult<ApiResponse<PublishBillHandler.Response>>> PublishAsync(Guid billId, CancellationToken cancellationToken) =>
-        HandleResultAsync(token => publishBillHandler.HandleAsync(User.GetRequiredMemberId(), billId, token), cancellationToken);
+    public Task<ActionResult<ApiResponse<PublishBillHandler.Response>>> PublishAsync(
+        Guid billId,
+        [FromBody] PublishBillHandler.Request? request,
+        CancellationToken cancellationToken) =>
+        HandleResultAsync(token => publishBillHandler.HandleAsync(User.GetRequiredMemberId(), billId, request, token), cancellationToken);
 
     /// <summary>
     /// Cancels an unpaid bill.
@@ -238,6 +266,17 @@ public sealed class BillsController(
         Guid MemberId,
         [property: Description("Amount this member must pay.")]
         decimal Amount);
+
+    /// <summary>Request body for configuring the VietQR payment destination.</summary>
+    public sealed record ConfigureVietQrPaymentRequest(
+        [property: Description("Six-digit bank BIN returned by GET /api/vietqr/banks.")]
+        [Required, RegularExpression("^[0-9]{6}$")] string BankBin,
+        [property: Description("Bank display name/short name selected by the owner.")]
+        [Required, MaxLength(150)] string BankName,
+        [property: Description("Destination bank account number or supported alias.")]
+        [Required, StringLength(19, MinimumLength = 3), RegularExpression("^[A-Za-z0-9]+$")] string AccountNumber,
+        [property: Description("Beneficiary name displayed next to the VietQR image.")]
+        [Required, MaxLength(100)] string AccountName);
 
     /// <summary>Request body for cancelling a bill.</summary>
     public sealed record CancelBillRequest(

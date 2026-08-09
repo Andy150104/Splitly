@@ -18,6 +18,7 @@ public sealed class BillPaymentStatusTests
             (ownerId, 50_000m),
             (secondMemberId, 50_000m)
         ]);
+        bill.ConfigureVietQrPaymentDestination("970415", "VietinBank", "113366668888", "TEST OWNER");
         bill.Activate();
 
         foreach (var split in bill.Splits)
@@ -32,4 +33,17 @@ public sealed class BillPaymentStatusTests
         Assert.Equal(100_000m, bill.PaidAmount);
         Assert.Equal(0m, bill.OutstandingAmount);
     }
+    [Fact]
+    public void Activate_WhenVietQrDestinationIsMissing_Throws()
+    {
+        var ownerId = Guid.NewGuid();
+        var bill = new Bill("Shared bill", 100_000m, "VND", ownerId);
+        bill.AddMember(ownerId, "owner@example.com");
+        bill.SetSplits([(ownerId, 100_000m)]);
+
+        var exception = Assert.Throws<InvalidOperationException>(() => bill.Activate());
+
+        Assert.Contains("VietQR payment destination", exception.Message);
+    }
+
 }

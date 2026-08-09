@@ -26,6 +26,7 @@ public sealed class BillSplit : BaseEntity
     public DateTimeOffset? PaidAtUtc { get; private set; }
     public int ReminderCount { get; private set; }
     public DateTimeOffset? LastReminderAtUtc { get; private set; }
+    public string? PaymentCode { get; private set; }
     public decimal RemainingAmount => Amount - PaidAmount;
 
     public Bill Bill { get; private set; } = null!;
@@ -46,6 +47,23 @@ public sealed class BillSplit : BaseEntity
 
         Amount = decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
         Status = BillSplitStatus.AwaitingPayment;
+    }
+
+    public void AssignPaymentCode(string paymentCode)
+    {
+        if (Status == BillSplitStatus.Paid || PaidAmount > 0)
+        {
+            throw new InvalidOperationException("A paid split cannot receive a new payment code.");
+        }
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(paymentCode);
+        string normalized = paymentCode.Trim().ToUpperInvariant();
+        if (normalized.Length is < 4 or > 32 || normalized.Any(character => !char.IsLetterOrDigit(character)))
+        {
+            throw new ArgumentException("Payment code must contain 4 to 32 letters or digits.", nameof(paymentCode));
+        }
+
+        PaymentCode = normalized;
     }
 
     public Payment RecordPayment(

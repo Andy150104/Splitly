@@ -61,6 +61,16 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
     public Guid CreatedByMemberId { get; private set; }
     public Guid? ExpenseGroupId { get; private set; }
     public BillSplitMethod? SplitMethod { get; private set; }
+    public string? PaymentBankBin { get; private set; }
+    public string? PaymentBankName { get; private set; }
+    public string? PaymentAccountNumber { get; private set; }
+    public string? PaymentAccountName { get; private set; }
+    public Guid? ReceivingPaymentAccountId { get; private set; }
+    public bool HasVietQrPaymentDestination =>
+        !string.IsNullOrWhiteSpace(PaymentBankBin) &&
+        !string.IsNullOrWhiteSpace(PaymentBankName) &&
+        !string.IsNullOrWhiteSpace(PaymentAccountNumber) &&
+        !string.IsNullOrWhiteSpace(PaymentAccountName);
 
     public Member CreatedByMember { get; private set; } = null!;
     public ExpenseGroup? ExpenseGroup { get; private set; }
@@ -142,6 +152,12 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
             throw new InvalidOperationException("A member cannot have more than one split on the same bill.");
         }
 
+        if (string.Equals(Currency, "VND", StringComparison.OrdinalIgnoreCase) &&
+            items.Any(item => item.Amount != decimal.Truncate(item.Amount)))
+        {
+            throw new InvalidOperationException("VND split amounts cannot contain fractional units.");
+        }
+
         var allocatedTotal = items.Sum(item => decimal.Round(item.Amount, 2, MidpointRounding.AwayFromZero));
         if (allocatedTotal != TotalAmount)
         {
@@ -161,6 +177,66 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
         }
     }
 
+    public void ConfigureVietQrPaymentDestination(
+        string bankBin,
+        string bankName,
+        string accountNumber,
+        string accountName)
+    {
+        EnsureDraft();
+        ArgumentException.ThrowIfNullOrWhiteSpace(bankBin);
+        ArgumentException.ThrowIfNullOrWhiteSpace(bankName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(accountNumber);
+        ArgumentException.ThrowIfNullOrWhiteSpace(accountName);
+
+        string normalizedBin = bankBin.Trim();
+        if (normalizedBin.Length != 6 || normalizedBin.Any(character => !char.IsDigit(character)))
+        {
+            throw new ArgumentException("Bank BIN must contain exactly 6 digits.", nameof(bankBin));
+        }
+
+        string normalizedAccountNumber = accountNumber.Trim().Replace(" ", string.Empty);
+        if (normalizedAccountNumber.Length is < 3 or > 19 ||
+            normalizedAccountNumber.Any(character => !char.IsLetterOrDigit(character)))
+        {
+            throw new ArgumentException("Account number must contain 3 to 19 letters or digits.", nameof(accountNumber));
+        }
+
+        string normalizedBankName = bankName.Trim();
+        if (normalizedBankName.Length > 150)
+        {
+            throw new ArgumentException("Bank name cannot exceed 150 characters.", nameof(bankName));
+        }
+
+        string normalizedAccountName = accountName.Trim();
+        if (normalizedAccountName.Length > 100)
+        {
+            throw new ArgumentException("Account name cannot exceed 100 characters.", nameof(accountName));
+        }
+
+        PaymentBankBin = normalizedBin;
+        PaymentBankName = normalizedBankName;
+        PaymentAccountNumber = normalizedAccountNumber;
+        PaymentAccountName = normalizedAccountName;
+        ReceivingPaymentAccountId = null;
+    }
+
+    public void ConfigureConnectedPaymentDestination(
+        Guid paymentAccountId,
+        string bankBin,
+        string bankName,
+        string accountNumber,
+        string accountName)
+    {
+        if (paymentAccountId == Guid.Empty)
+        {
+            throw new ArgumentException("Payment account ID is required.", nameof(paymentAccountId));
+        }
+
+        ConfigureVietQrPaymentDestination(bankBin, bankName, accountNumber, accountName);
+        ReceivingPaymentAccountId = paymentAccountId;
+    }
+
     public void Publish(DateTimeOffset publishedAtUtc)
     {
         if (Status != BillStatus.Draft || Splits.Count == 0)
@@ -176,6 +252,21 @@ public sealed class Bill : AuditableEntity, IAggregateRoot
         if (Splits.Any(split => string.IsNullOrWhiteSpace(split.EmailSnapshot)))
         {
             throw new InvalidOperationException("Every bill member requires an email snapshot before publishing.");
+        }
+
+        if (!string.Equals(Currency, "VND", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("VietQR payment requests currently require the bill currency to be VND.");
+        }
+
+        if (!HasVietQrPaymentDestination)
+        {
+            throw new InvalidOperationException("Configure the bill owner's VietQR payment destination before publishing.");
+        }
+
+        if (Splits.Any(split => split.Amount > 9_999_999_999_999m))
+        {
+            throw new InvalidOperationException("VietQR supports payment amounts of at most 13 digits.");
         }
 
         Status = BillStatus.Published;

@@ -16,6 +16,12 @@ public sealed class BillSplitDbContext(
     public DbSet<Bill> Bills => Set<Bill>();
     public DbSet<BillSplit> BillSplits => Set<BillSplit>();
     public DbSet<Payment> Payments => Set<Payment>();
+    public DbSet<MemberPaymentAccount> MemberPaymentAccounts => Set<MemberPaymentAccount>();
+    public DbSet<BeneficiaryPayoutAccount> BeneficiaryPayoutAccounts => Set<BeneficiaryPayoutAccount>();
+    public DbSet<PaymentOrder> PaymentOrders => Set<PaymentOrder>();
+    public DbSet<Payout> Payouts => Set<Payout>();
+    public DbSet<WebhookInbox> WebhookInbox => Set<WebhookInbox>();
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
     public DbSet<EmailJob> EmailJobs => Set<EmailJob>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();

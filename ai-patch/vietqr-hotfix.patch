@@ -1,0 +1,18 @@
+diff --git a/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs b/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs
+index 10b7307..90a8716 100644
+--- a/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs
++++ b/src/BillSplitService.Application/Features/Bills/ConfigureVietQrPayment/ConfigureVietQrPaymentHandler.cs
+@@ -50,10 +50,10 @@ public sealed class ConfigureVietQrPaymentHandler(
+         }
+ 
+         DateTimeOffset now = clock.UtcNow;
+-        string accountNumber = bill.PaymentAccountNumber!;
+-        string maskedAccountNumber = accountNumber.Length <= 4
++        string configuredAccountNumber = bill.PaymentAccountNumber!;
++        string maskedAccountNumber = configuredAccountNumber.Length <= 4
+             ? "****"
+-            : $"****{accountNumber[^4..]}";
++            : $"****{configuredAccountNumber[^4..]}";
+         await auditRepository.AddAsync(
+             new AuditLog(actorMemberId, "VietQrPaymentDestinationConfigured", nameof(Bill), bill.Id, now,
+                 newValue: $"{bill.PaymentBankBin}:{maskedAccountNumber}"),
