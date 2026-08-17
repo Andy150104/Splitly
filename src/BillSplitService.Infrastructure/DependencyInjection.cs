@@ -8,7 +8,11 @@ using BillSplitService.Infrastructure.Authentication;
 using BillSplitService.Infrastructure.VietQr;
 using BillSplitService.Infrastructure.PayOs;
 using BillSplitService.Infrastructure.Workers;
+using BillSplitService.Infrastructure.Messaging;
+using BillSplitService.Infrastructure.Messaging.Consumers;
+using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -24,15 +28,20 @@ public static class DependencyInjection
             ?? throw new InvalidOperationException("Connection string 'DefaultConnection' is missing.");
 
         services.AddDbContext<BillSplitDbContext>(options =>
+        {
             options.UseNpgsql(
                 connectionString,
-                npgsqlOptions => npgsqlOptions.EnableRetryOnFailure()));
+                npgsqlOptions => npgsqlOptions.EnableRetryOnFailure());
+            options.ConfigureWarnings(warnings =>
+                warnings.Ignore(RelationalEventId.PendingModelChangesWarning));
+        });
 
         services.AddScoped(typeof(IReadRepository<>), typeof(Repository<>));
         services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
         services.AddScoped<IUnitOfWork, UnitOfWork>();
         services.AddScoped<IBillRepository, BillRepository>();
         services.AddScoped<IMemberRepository, MemberRepository>();
+        services.AddScoped<IAccessControlRepository, AccessControlRepository>();
         services.AddScoped<IExpenseGroupRepository, ExpenseGroupRepository>();
         services.AddScoped<IAuthenticationRepository, AuthenticationRepository>();
         services.AddScoped<IMemberPaymentAccountRepository, MemberPaymentAccountRepository>();
@@ -45,6 +54,7 @@ public static class DependencyInjection
         services.AddScoped<IGoogleIdentityVerifier, GoogleIdentityVerifier>();
         services.AddScoped<IAccessTokenService, JweAccessTokenService>();
         services.AddSingleton<IAdministratorBootstrapPolicy, AdministratorBootstrapPolicy>();
+        services.AddScoped<IMessageBus, MassTransitMessageBus>();
         services.AddHttpClient<IVietQrService, VietQrService>(client =>
         {
             client.BaseAddress = new Uri("https://api.vietqr.io/");
@@ -58,6 +68,46 @@ public static class DependencyInjection
         });
         services.AddHostedService<EmailJobWorker>();
         services.AddHostedService<PayoutOutboxWorker>();
+
+        services.AddMassTransit(x =>
+        {
+            x.AddConsumer<PaymentCollectedConsumer>();
+
+            bool useRabbitMq = configuration.GetValue("RabbitMQ:UseRabbitMQ", false);
+            if (useRabbitMq)
+            {
+                x.UsingRabbitMq((context, cfg) =>
+                {
+                    var host = configuration["RabbitMQ:Host"] ?? "localhost";
+                    ushort port = configuration.GetValue<ushort>("RabbitMQ:Port", 5672);
+                    var username = configuration["RabbitMQ:Username"] ?? "guest";
+                    var password = configuration["RabbitMQ:Password"] ?? "guest";
+                    var virtualHost = configuration["RabbitMQ:VirtualHost"] ?? "/";
+
+                    cfg.Host(host, port, virtualHost, h =>
+                    {
+                        h.Username(username);
+                        h.Password(password);
+                    });
+
+                    // High-performance throughput optimization
+                    cfg.PrefetchCount = 32;
+                    cfg.ReceiveEndpoint("payment-collected-queue", e =>
+                    {
+                        e.ConcurrentMessageLimit = 16;
+                        e.ConfigureConsumer<PaymentCollectedConsumer>(context);
+                    });
+                });
+            }
+            else
+            {
+                x.UsingInMemory((context, cfg) =>
+                {
+                    cfg.ConcurrentMessageLimit = 16;
+                    cfg.ConfigureEndpoints(context);
+                });
+            }
+        });
 
         return services;
     }

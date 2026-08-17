@@ -14,6 +14,7 @@ public sealed class PaymentOrdersController(
     GetPaymentOrderHandler getHandler) : AbstractApiAsyncController
 {
     [HttpPost("api/bill-splits/{billSplitId:guid}/payment-order")]
+    [Authorize(Policy = AuthorizationConstants.PaymentsCreatePolicy)]
     public Task<ActionResult<ApiResponse<CreatePaymentOrderHandler.Response>>> CreatePaymentOrderAsync(
         Guid billSplitId,
         CancellationToken cancellationToken) =>
@@ -22,6 +23,7 @@ public sealed class PaymentOrdersController(
             cancellationToken);
 
     [HttpGet("api/payment-orders/{id:guid}")]
+    [Authorize(Policy = AuthorizationConstants.PaymentsReadPolicy)]
     public Task<ActionResult<ApiResponse<GetPaymentOrderHandler.Response>>> GetPaymentOrderAsync(
         Guid id,
         CancellationToken cancellationToken) =>

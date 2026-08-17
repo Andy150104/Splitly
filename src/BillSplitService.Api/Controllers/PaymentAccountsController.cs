@@ -18,6 +18,7 @@ public sealed class PaymentAccountsController(
     /// Lists bank accounts connected by the authenticated member.
     /// </summary>
     [HttpGet]
+    [Authorize(Policy = AuthorizationConstants.PaymentAccountsReadPolicy)]
     public Task<ActionResult<ApiResponse<IReadOnlyCollection<ListPaymentAccountsHandler.Item>>>> ListAsync(
         CancellationToken cancellationToken) =>
         HandleResultAsync(
@@ -28,6 +29,7 @@ public sealed class PaymentAccountsController(
     /// Makes one connected bank account the default receiving account for future bills.
     /// </summary>
     [HttpPut("{paymentAccountId:guid}/default")]
+    [Authorize(Policy = AuthorizationConstants.PaymentAccountsUpdatePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> SetDefaultAsync(
         Guid paymentAccountId,
         CancellationToken cancellationToken) =>

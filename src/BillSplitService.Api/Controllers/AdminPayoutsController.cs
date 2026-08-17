@@ -9,7 +9,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace BillSplitService.Api.Controllers;
 
-[Authorize(Policy = AuthorizationConstants.AdministratorPolicy)]
+[Authorize]
 [Route("api/admin/payouts")]
 public sealed class AdminPayoutsController(
     ListReviewRequiredPayoutsHandler listHandler,
@@ -17,6 +17,7 @@ public sealed class AdminPayoutsController(
     ManualResolvePayoutHandler manualResolveHandler) : AbstractApiAsyncController
 {
     [HttpGet("review-required")]
+    [Authorize(Policy = AuthorizationConstants.PayoutsReadPolicy)]
     public Task<ActionResult<ApiResponse<IReadOnlyCollection<ListReviewRequiredPayoutsHandler.Item>>>> ListReviewRequiredAsync(
         CancellationToken cancellationToken) =>
         HandleResultAsync(
@@ -24,6 +25,7 @@ public sealed class AdminPayoutsController(
             cancellationToken);
 
     [HttpPost("{id:guid}/retry")]
+    [Authorize(Policy = AuthorizationConstants.PayoutsRetryPolicy)]
     public Task<ActionResult<ApiResponse<bool>>> RetryAsync(
         Guid id,
         [FromBody] RetryPayoutHandler.Request? request,
@@ -33,6 +35,7 @@ public sealed class AdminPayoutsController(
             cancellationToken);
 
     [HttpPost("{id:guid}/manual-resolve")]
+    [Authorize(Policy = AuthorizationConstants.PayoutsResolvePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> ManualResolveAsync(
         Guid id,
         [FromBody] ManualResolvePayoutHandler.Request request,

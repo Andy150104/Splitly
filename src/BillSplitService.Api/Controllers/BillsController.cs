@@ -46,6 +46,7 @@ public sealed class BillsController(
     /// The authenticated user becomes the bill owner.
     /// </remarks>
     [HttpPost]
+    [Authorize(Policy = AuthorizationConstants.BillsCreatePolicy)]
     public Task<ActionResult<ApiResponse<CreateBillHandler.Response>>> CreateAsync(
         SaveBillRequest request,
         CancellationToken cancellationToken) =>
@@ -63,6 +64,7 @@ public sealed class BillsController(
     /// Only the bill owner can update a bill, and only while it is still in Draft status.
     /// </remarks>
     [HttpPut("{billId:guid}")]
+    [Authorize(Policy = AuthorizationConstants.BillsUpdatePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> UpdateAsync(
         Guid billId,
         SaveBillRequest request,
@@ -81,6 +83,7 @@ public sealed class BillsController(
     /// the current user is one of the members who owes money.
     /// </remarks>
     [HttpGet]
+    [Authorize(Policy = AuthorizationConstants.BillsReadPolicy)]
     public Task<ActionResult<ApiResponse<PagedResult<ListBillsHandler.Item>>>> ListAsync(
         [FromQuery] bool owed = false,
         [FromQuery, Range(1, int.MaxValue)] int pageNumber = 1,
@@ -97,6 +100,7 @@ public sealed class BillsController(
     /// The current user must be the bill owner or one of the bill members.
     /// </remarks>
     [HttpGet("{billId:guid}")]
+    [Authorize(Policy = AuthorizationConstants.BillsReadPolicy)]
     public Task<ActionResult<ApiResponse<GetBillHandler.Response>>> GetAsync(Guid billId, CancellationToken cancellationToken) =>
         HandleResultAsync(token => getBillHandler.HandleAsync(User.GetRequiredMemberId(), billId, token), cancellationToken);
 
@@ -108,6 +112,7 @@ public sealed class BillsController(
     /// Splits should be recalculated after changing members.
     /// </remarks>
     [HttpPost("{billId:guid}/members")]
+    [Authorize(Policy = AuthorizationConstants.BillsManageMembersPolicy)]
     public Task<ActionResult<ApiResponse<AddBillMembersHandler.Response>>> AddMembersAsync(
         Guid billId,
         AddBillMembersRequest request,
@@ -124,6 +129,7 @@ public sealed class BillsController(
     /// Only the bill owner can remove members. Removing a member requires recalculating splits.
     /// </remarks>
     [HttpDelete("{billId:guid}/members/{memberId:guid}")]
+    [Authorize(Policy = AuthorizationConstants.BillsManageMembersPolicy)]
     public Task<ActionResult<ApiResponse<bool>>> RemoveMemberAsync(Guid billId, Guid memberId, CancellationToken cancellationToken) =>
         HandleResultAsync(token => removeBillMemberHandler.HandleAsync(User.GetRequiredMemberId(), billId, memberId, token), cancellationToken);
 
@@ -135,6 +141,7 @@ public sealed class BillsController(
     /// The sum of custom allocations must equal the bill total.
     /// </remarks>
     [HttpPost("{billId:guid}/calculate")]
+    [Authorize(Policy = AuthorizationConstants.BillsCalculatePolicy)]
     public Task<ActionResult<ApiResponse<CalculateBillHandler.Response>>> CalculateAsync(
         Guid billId,
         CalculateBillRequest request,
@@ -153,6 +160,7 @@ public sealed class BillsController(
     /// Each member will receive a VietQR containing their own remaining split amount.
     /// </remarks>
     [HttpPut("{billId:guid}/vietqr-payment")]
+    [Authorize(Policy = AuthorizationConstants.BillsConfigurePaymentPolicy)]
     public Task<ActionResult<ApiResponse<ConfigureVietQrPaymentHandler.Response>>> ConfigureVietQrPaymentAsync(
         Guid billId,
         ConfigureVietQrPaymentRequest request,
@@ -176,6 +184,7 @@ public sealed class BillsController(
     /// whose total equals the bill total.
     /// </remarks>
     [HttpPost("{billId:guid}/publish")]
+    [Authorize(Policy = AuthorizationConstants.BillsPublishPolicy)]
     public Task<ActionResult<ApiResponse<PublishBillHandler.Response>>> PublishAsync(
         Guid billId,
         [FromBody] PublishBillHandler.Request? request,
@@ -190,6 +199,7 @@ public sealed class BillsController(
     /// this endpoint because they need adjustment or refund handling.
     /// </remarks>
     [HttpPost("{billId:guid}/cancel")]
+    [Authorize(Policy = AuthorizationConstants.BillsDeletePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> CancelAsync(Guid billId, CancelBillRequest request, CancellationToken cancellationToken) =>
         HandleResultAsync(token => cancelBillHandler.HandleAsync(User.GetRequiredMemberId(), billId, request.Reason, token), cancellationToken);
 
@@ -201,6 +211,7 @@ public sealed class BillsController(
     /// or omit memberIds to remind all members with outstanding amounts.
     /// </remarks>
     [HttpPost("{billId:guid}/reminders")]
+    [Authorize(Policy = AuthorizationConstants.BillsSendRemindersPolicy)]
     public Task<ActionResult<ApiResponse<SendBillRemindersHandler.Response>>> RemindAsync(
         Guid billId,
         SendRemindersRequest request,
@@ -215,6 +226,7 @@ public sealed class BillsController(
     /// The amount cannot exceed the member's outstanding split amount.
     /// </remarks>
     [HttpPost("{billId:guid}/members/{memberId:guid}/manual-payments")]
+    [Authorize(Policy = AuthorizationConstants.PaymentsRecordManualPolicy)]
     public Task<ActionResult<ApiResponse<RecordManualPaymentHandler.Response>>> RecordManualPaymentAsync(
         Guid billId,
         Guid memberId,

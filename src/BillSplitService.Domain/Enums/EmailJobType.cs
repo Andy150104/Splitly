@@ -7,5 +7,6 @@ public enum EmailJobType
     PaymentRequest = 3,
     PaymentReminder = 4,
     PaymentConfirmation = 5,
-    BillCancelled = 6
+    BillCancelled = 6,
+    LoginCode = 7
 }

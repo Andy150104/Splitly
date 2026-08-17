@@ -15,9 +15,13 @@ internal sealed class MemberConfiguration : IEntityTypeConfiguration<Member>
         builder.Property(member => member.GoogleSubject).HasMaxLength(255);
         builder.Property(member => member.AvatarUrl).HasMaxLength(2048);
         builder.Property(member => member.Status).HasConversion<string>().HasMaxLength(20);
-        builder.Property(member => member.Role).HasConversion<string>().HasMaxLength(30);
+        builder.HasOne(member => member.Role)
+            .WithMany()
+            .HasForeignKey(member => member.RoleId)
+            .OnDelete(DeleteBehavior.Restrict);
         builder.Ignore(member => member.IsActive);
         builder.HasIndex(member => member.Email).IsUnique();
         builder.HasIndex(member => member.GoogleSubject).IsUnique().HasFilter("\"GoogleSubject\" IS NOT NULL");
+        builder.HasIndex(member => member.RoleId);
     }
 }

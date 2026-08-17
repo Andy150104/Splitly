@@ -8,7 +8,7 @@ using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Api.Services;
 using BillSplitService.Api.Authorization;
 using BillSplitService.Api.Configuration;
-using BillSplitService.Domain.Enums;
+using BillSplitService.Domain.Constants;
 using BillSplitService.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
@@ -18,7 +18,13 @@ DotEnvLoader.Load();
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Logging.ClearProviders();
-builder.Logging.AddConsole();
+builder.Logging.AddSimpleConsole(options =>
+{
+    options.IncludeScopes = false;
+    options.SingleLine = true;
+    options.TimestampFormat = "[HH:mm:ss] ";
+    options.ColorBehavior = Microsoft.Extensions.Logging.Console.LoggerColorBehavior.Enabled;
+});
 
 builder.Services.AddApplicationServices();
 builder.Services.AddInfrastructureServices(builder.Configuration);
@@ -64,9 +70,12 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy(
         AuthorizationConstants.AuthenticatedUserPolicy,
         policy => policy.RequireAuthenticatedUser());
-    options.AddPolicy(
-        AuthorizationConstants.AdministratorPolicy,
-        policy => policy.RequireRole(MemberRole.Administrator.ToString()));
+    foreach (var permission in SystemPermissions.All)
+    {
+        options.AddPolicy(
+            AuthorizationConstants.ForPermission(permission.Code),
+            policy => policy.RequireClaim(AuthenticationConstants.PermissionClaim, permission.Code));
+    }
 });
 builder.Services.AddRateLimiter(options =>
 {

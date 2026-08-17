@@ -17,6 +17,7 @@ public sealed class PayoutAccountsController(
     SetDefaultPayoutAccountHandler setDefaultHandler) : AbstractApiAsyncController
 {
     [HttpPost]
+    [Authorize(Policy = AuthorizationConstants.PayoutAccountsCreatePolicy)]
     public Task<ActionResult<ApiResponse<AddPayoutAccountHandler.Response>>> AddAsync(
         [FromBody] AddPayoutAccountHandler.Request request,
         CancellationToken cancellationToken) =>
@@ -25,6 +26,7 @@ public sealed class PayoutAccountsController(
             cancellationToken);
 
     [HttpGet]
+    [Authorize(Policy = AuthorizationConstants.PayoutAccountsReadPolicy)]
     public Task<ActionResult<ApiResponse<IReadOnlyCollection<ListPayoutAccountsHandler.Item>>>> ListAsync(
         CancellationToken cancellationToken) =>
         HandleResultAsync(
@@ -32,6 +34,7 @@ public sealed class PayoutAccountsController(
             cancellationToken);
 
     [HttpPut("{id:guid}/default")]
+    [Authorize(Policy = AuthorizationConstants.PayoutAccountsUpdatePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> SetDefaultAsync(
         Guid id,
         CancellationToken cancellationToken) =>

@@ -33,6 +33,7 @@ public sealed class GroupsController(
     /// family subscriptions, trips or house expenses.
     /// </remarks>
     [HttpPost]
+    [Authorize(Policy = AuthorizationConstants.GroupsCreatePolicy)]
     public Task<ActionResult<ApiResponse<CreateGroupHandler.Response>>> CreateAsync(
         CreateGroupRequest request,
         CancellationToken cancellationToken) =>
@@ -48,6 +49,7 @@ public sealed class GroupsController(
     /// Returns groups where the current user is owner or active member. Results are paginated.
     /// </remarks>
     [HttpGet]
+    [Authorize(Policy = AuthorizationConstants.GroupsReadPolicy)]
     public Task<ActionResult<ApiResponse<PagedResult<ListGroupsHandler.Item>>>> ListAsync(
         [FromQuery, Range(1, int.MaxValue)] int pageNumber = 1,
         [FromQuery, Range(1, PageRequest.MaximumPageSize)] int pageSize = PageRequest.DefaultPageSize,
@@ -63,6 +65,7 @@ public sealed class GroupsController(
     /// The current user must belong to the group. Owners also receive ownership flags used by the UI.
     /// </remarks>
     [HttpGet("{groupId:guid}")]
+    [Authorize(Policy = AuthorizationConstants.GroupsReadPolicy)]
     public Task<ActionResult<ApiResponse<GetGroupHandler.Response>>> GetAsync(
         Guid groupId,
         CancellationToken cancellationToken) =>
@@ -78,6 +81,7 @@ public sealed class GroupsController(
     /// are created as pending members and can activate later through Google login.
     /// </remarks>
     [HttpPost("{groupId:guid}/members")]
+    [Authorize(Policy = AuthorizationConstants.GroupsManageMembersPolicy)]
     public Task<ActionResult<ApiResponse<AddGroupMembersHandler.Response>>> AddMembersAsync(
         Guid groupId,
         AddGroupMembersRequest request,
@@ -94,6 +98,7 @@ public sealed class GroupsController(
     /// of hard-deleted so history can remain auditable.
     /// </remarks>
     [HttpDelete("{groupId:guid}/members/{memberId:guid}")]
+    [Authorize(Policy = AuthorizationConstants.GroupsManageMembersPolicy)]
     public Task<ActionResult<ApiResponse<bool>>> RemoveMemberAsync(
         Guid groupId,
         Guid memberId,
@@ -109,6 +114,7 @@ public sealed class GroupsController(
     /// Only the owner can close a group. Closed groups cannot receive new members or be used for new bills.
     /// </remarks>
     [HttpPost("{groupId:guid}/close")]
+    [Authorize(Policy = AuthorizationConstants.GroupsDeletePolicy)]
     public Task<ActionResult<ApiResponse<bool>>> CloseAsync(Guid groupId, CancellationToken cancellationToken) =>
         HandleResultAsync(
             token => closeGroupHandler.HandleAsync(User.GetRequiredMemberId(), groupId, token),

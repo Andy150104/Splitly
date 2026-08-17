@@ -1,4 +1,5 @@
 using BillSplitService.Domain.Common;
+using BillSplitService.Domain.Constants;
 using BillSplitService.Domain.Enums;
 
 namespace BillSplitService.Domain.Entities;
@@ -29,9 +30,12 @@ public sealed class Member : AuditableEntity, IAggregateRoot
     public string? GoogleSubject { get; private set; }
     public string? AvatarUrl { get; private set; }
     public MemberStatus Status { get; private set; } = MemberStatus.Active;
-    public MemberRole Role { get; private set; } = MemberRole.User;
+    public Guid RoleId { get; private set; } = SystemRoles.UserId;
+    public AccessRole Role { get; private set; } = null!;
     public bool IsActive => Status == MemberStatus.Active;
     public DateTimeOffset? LastLoginAtUtc { get; private set; }
+
+    public ICollection<MemberPermissionOverride> PermissionOverrides { get; private set; } = [];
 
     public ICollection<ExpenseGroupMember> GroupMemberships { get; private set; } = [];
     public ICollection<Bill> CreatedBills { get; private set; } = [];
@@ -87,9 +91,41 @@ public sealed class Member : AuditableEntity, IAggregateRoot
         Status = MemberStatus.Active;
     }
 
-    public void PromoteToAdministrator() => Role = MemberRole.Administrator;
+    public void PromoteToAdministrator() => AssignRole(SystemRoles.AdministratorId);
 
-    public void DemoteToUser() => Role = MemberRole.User;
+    public void DemoteToUser() => AssignRole(SystemRoles.UserId);
+
+    public void AssignRole(Guid roleId)
+    {
+        if (roleId == Guid.Empty)
+        {
+            throw new ArgumentException("Role id is required.", nameof(roleId));
+        }
+
+        if (RoleId == roleId)
+        {
+            return;
+        }
+
+        RoleId = roleId;
+        PermissionOverrides.Clear();
+    }
+
+    public void AssignRole(AccessRole role)
+    {
+        ArgumentNullException.ThrowIfNull(role);
+        AssignRole(role.Id);
+        Role = role;
+    }
+
+    public void ReplacePermissionOverrides(IEnumerable<MemberPermissionOverride> overrides)
+    {
+        PermissionOverrides.Clear();
+        foreach (MemberPermissionOverride permissionOverride in overrides)
+        {
+            PermissionOverrides.Add(permissionOverride);
+        }
+    }
 
     public void Deactivate() => Status = MemberStatus.Deleted;
 }

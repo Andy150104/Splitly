@@ -4,4 +4,6 @@ public sealed record AccessTokenPayload(
     Guid MemberId,
     Guid SessionId,
     string TokenId,
-    DateTimeOffset ExpiresAtUtc);
+    DateTimeOffset ExpiresAtUtc,
+    string? RoleCode,
+    IReadOnlySet<string> PermissionCodes);

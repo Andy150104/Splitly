@@ -11,6 +11,10 @@ public sealed class BillSplitDbContext(
     : DbContext(options)
 {
     public DbSet<Member> Members => Set<Member>();
+    public DbSet<AccessRole> AccessRoles => Set<AccessRole>();
+    public DbSet<Permission> Permissions => Set<Permission>();
+    public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
+    public DbSet<MemberPermissionOverride> MemberPermissionOverrides => Set<MemberPermissionOverride>();
     public DbSet<ExpenseGroup> ExpenseGroups => Set<ExpenseGroup>();
     public DbSet<ExpenseGroupMember> ExpenseGroupMembers => Set<ExpenseGroupMember>();
     public DbSet<Bill> Bills => Set<Bill>();
@@ -24,6 +28,9 @@ public sealed class BillSplitDbContext(
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
     public DbSet<EmailJob> EmailJobs => Set<EmailJob>();
+    public DbSet<EmailTemplate> EmailTemplates => Set<EmailTemplate>();
+    public DbSet<LoginCode> LoginCodes => Set<LoginCode>();
+    public DbSet<SupportRequest> SupportRequests => Set<SupportRequest>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)

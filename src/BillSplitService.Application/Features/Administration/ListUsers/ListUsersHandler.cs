@@ -23,7 +23,8 @@ public sealed class ListUsersHandler(IReadRepository<Member> memberRepository)
             member.FullName,
             member.Email,
             member.Status.ToString(),
-            member.Role.ToString(),
+            member.Role.Id,
+            member.Role.Code,
             member.CreatedAtUtc,
             member.LastLoginAtUtc)).ToArray();
 
@@ -40,6 +41,7 @@ public sealed class ListUsersHandler(IReadRepository<Member> memberRepository)
                     member.Email.Contains(search) ||
                     member.FullName.Contains(search)))
         {
+            AddInclude(member => member.Role);
             ApplyOrderBy(member => member.Email);
         }
     }
@@ -49,6 +51,7 @@ public sealed class ListUsersHandler(IReadRepository<Member> memberRepository)
         string Name,
         string Email,
         string Status,
+        Guid RoleId,
         string Role,
         DateTimeOffset CreatedAtUtc,
         DateTimeOffset? LastLoginAtUtc);

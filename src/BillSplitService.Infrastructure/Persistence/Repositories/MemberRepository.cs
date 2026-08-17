@@ -12,7 +12,9 @@ internal sealed class MemberRepository(BillSplitDbContext dbContext)
         bool forUpdate = false,
         CancellationToken cancellationToken = default)
     {
-        IQueryable<Member> query = DbContext.Members;
+        IQueryable<Member> query = DbContext.Members
+            .Include(member => member.PermissionOverrides)
+            .ThenInclude(item => item.Permission);
         if (!forUpdate)
         {
             query = query.AsNoTracking();
@@ -26,7 +28,9 @@ internal sealed class MemberRepository(BillSplitDbContext dbContext)
         bool forUpdate = false,
         CancellationToken cancellationToken = default)
     {
-        IQueryable<Member> query = DbContext.Members;
+        IQueryable<Member> query = DbContext.Members
+            .Include(member => member.PermissionOverrides)
+            .ThenInclude(item => item.Permission);
         if (!forUpdate)
         {
             query = query.AsNoTracking();

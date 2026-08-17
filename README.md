@@ -71,7 +71,10 @@ the retrying email background worker.
 Create a Google OAuth 2.0 Web Client and configure its client ID through user secrets or an environment
 variable. The frontend sends the Google Identity Services ID token to `POST /api/auth/google`; the backend
 validates its signature, issuer, expiry, verified email and audience before issuing an internal session.
-The returned access token is a JWE encrypted token. Clients should not decode it; send it back as a Bearer token.
+The returned access token is a JWE encrypted token whose inner JWT contains a role and effective-permission
+snapshot. Browser clients must not receive the encryption key or decode it; send the token back as a Bearer token
+and use `GET /api/auth/me/permissions` for current UI authorization state. The API reloads current permissions
+from the database for every authenticated request.
 
 ```powershell
 dotnet user-secrets set "Authentication:Google:ClientId" "<google-web-client-id>" `

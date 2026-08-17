@@ -15,6 +15,7 @@ public sealed class VietQrController(ListVietQrBanksHandler listBanksHandler) : 
     /// Returns the bank directory currently supported by VietQR.
     /// </summary>
     [HttpGet("banks")]
+    [Authorize(Policy = AuthorizationConstants.BanksReadPolicy)]
     public Task<ActionResult<ApiResponse<IReadOnlyCollection<VietQrBankInfo>>>> ListBanksAsync(
         CancellationToken cancellationToken) =>
         HandleRequestAsync(token => listBanksHandler.HandleAsync(token), cancellationToken);

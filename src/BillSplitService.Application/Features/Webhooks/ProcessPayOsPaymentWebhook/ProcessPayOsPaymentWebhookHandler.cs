@@ -1,6 +1,7 @@
 using System.Text.Json;
 using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Abstractions.Services;
+using BillSplitService.Application.Events;
 using BillSplitService.Application.Models;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
@@ -13,8 +14,10 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
     IPaymentOrderRepository paymentOrderRepository,
     IBillRepository billRepository,
     IOutboxMessageRepository outboxMessageRepository,
+    IRepository<EmailJob> emailJobRepository,
     IUnitOfWork unitOfWork,
-    IClock clock)
+    IClock clock,
+    IMessageBus messageBus)
 {
     public async Task<Result<bool>> HandleAsync(
         string rawBody,
@@ -48,8 +51,8 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
         return await unitOfWork.ExecuteInTransactionAsync(
             async token =>
             {
-                // Inbox idempotency, PaymentOrder transition, split payment, bill status, and
-                // payout outbox are committed together. The transaction callback is DB-only.
+                // Inbox idempotency, PaymentOrder transition, split payment, bill status,
+                // payment confirmation email, and payout outbox are committed together.
                 if (await webhookInboxRepository.ExistsAsync("PayOS", eventId, token))
                 {
                     return Result<bool>.Success(true);
@@ -122,7 +125,7 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
                 }
 
                 paymentOrder.MarkCollected(now);
-                split.RecordPayment(
+                Payment payment = split.RecordPayment(
                     webhookData.Amount,
                     split.MemberId,
                     note: $"PayOS collection {providerReference}",
@@ -131,6 +134,9 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
                 bill.RefreshPaymentStatus(now);
 
                 await webhookInboxRepository.AddAsync(new WebhookInbox("PayOS", eventId, now), token);
+                await emailJobRepository.AddAsync(
+                    new EmailJob(split.EmailSnapshot, EmailJobType.PaymentConfirmation, nameof(Payment), payment.Id, now),
+                    token);
 
                 string outboxPayload = JsonSerializer.Serialize(new
                 {
@@ -145,6 +151,19 @@ public sealed class ProcessPayOsPaymentWebhookHandler(
 
                 await outboxMessageRepository.AddAsync(
                     new OutboxMessage("InitiatePayout", outboxPayload, now),
+                    token);
+
+                // Publish PaymentCollectedEvent to MassTransit RabbitMQ Message Queue
+                await messageBus.PublishAsync(
+                    new PaymentCollectedEvent(
+                        paymentOrder.Id,
+                        paymentOrder.BeneficiaryMemberId,
+                        paymentOrder.Amount,
+                        paymentOrder.BeneficiaryBankBin,
+                        paymentOrder.BeneficiaryBankCode,
+                        paymentOrder.BeneficiaryAccountNumber,
+                        paymentOrder.BeneficiaryAccountHolderName,
+                        now),
                     token);
 
                 return Result<bool>.Success(true);

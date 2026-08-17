@@ -1,5 +1,6 @@
 using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Abstractions.Services;
+using BillSplitService.Application.Features.Authentication;
 using BillSplitService.Application.Models;
 using BillSplitService.Domain.Entities;
 using BillSplitService.Domain.Enums;
@@ -8,6 +9,7 @@ namespace BillSplitService.Application.Features.Authentication.DevLogin;
 
 public sealed class DevLoginHandler(
     IMemberRepository memberRepository,
+    IAccessControlRepository accessControlRepository,
     IAuthenticationRepository authenticationRepository,
     IRepository<AuditLog> auditRepository,
     IUnitOfWork unitOfWork,
@@ -52,6 +54,11 @@ public sealed class DevLoginHandler(
         DateTimeOffset now = clock.UtcNow;
         member.Activate(now);
 
+        AccessTokenClaimsSnapshot tokenClaims = await AccessTokenClaimsSnapshot.CreateAsync(
+            member,
+            accessControlRepository,
+            cancellationToken);
+
         string refreshToken = secureTokenService.GenerateToken();
         var session = new UserSession(
             member.Id,
@@ -63,6 +70,8 @@ public sealed class DevLoginHandler(
         string accessToken = accessTokenService.Create(
             member.Id,
             session.Id,
+            tokenClaims.RoleCode,
+            tokenClaims.PermissionCodes,
             now,
             session.AccessTokenExpiresAtUtc);
         session.Rotate(

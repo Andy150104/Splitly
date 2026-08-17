@@ -13,7 +13,7 @@ public sealed class OpaqueTokenAuthenticationHandler(
     ILoggerFactory logger,
     UrlEncoder encoder,
     IAuthenticationRepository authenticationRepository,
-    IMemberRepository memberRepository,
+    IAccessControlRepository accessControlRepository,
     ISecureTokenService secureTokenService,
     IAccessTokenService accessTokenService,
     IClock clock)
@@ -50,7 +50,7 @@ public sealed class OpaqueTokenAuthenticationHandler(
             return AuthenticateResult.Fail("Bearer token is invalid or expired.");
         }
 
-        var member = await memberRepository.GetByIdAsync(session.MemberId, Context.RequestAborted);
+        var member = await accessControlRepository.GetMemberAccessAsync(session.MemberId, cancellationToken: Context.RequestAborted);
         if (member is null || member.Status != MemberStatus.Active)
         {
             return AuthenticateResult.Fail("The account is unavailable.");
@@ -60,9 +60,13 @@ public sealed class OpaqueTokenAuthenticationHandler(
         [
             new(ClaimTypes.NameIdentifier, session.MemberId.ToString()),
             new(ClaimTypes.Email, member.Email),
-            new(ClaimTypes.Role, member.Role.ToString()),
+            new(ClaimTypes.Role, member.Role.Code),
             new(AuthenticationConstants.SessionIdClaim, session.Id.ToString())
         ];
+        claims = claims
+            .Concat(BillSplitService.Domain.Services.AccessControlEvaluator.Calculate(member)
+                .Select(code => new Claim(AuthenticationConstants.PermissionClaim, code)))
+            .ToArray();
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme.Name));
         return AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name));
     }

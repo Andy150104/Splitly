@@ -17,14 +17,33 @@ internal sealed class JweAccessTokenService(
 {
     private const string TokenIdClaim = JwtRegisteredClaimNames.Jti;
     private const string SessionIdClaim = "session_id";
+    private const string RoleClaim = "role";
+    private const string PermissionClaim = "permission";
     private readonly JsonWebTokenHandler tokenHandler = new();
 
     public string Create(
         Guid memberId,
         Guid sessionId,
+        string roleCode,
+        IReadOnlyCollection<string> permissionCodes,
         DateTimeOffset issuedAtUtc,
         DateTimeOffset expiresAtUtc)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(roleCode);
+
+        Claim[] claims =
+        [
+            new Claim(JwtRegisteredClaimNames.Sub, memberId.ToString()),
+            new Claim(SessionIdClaim, sessionId.ToString()),
+            new Claim(TokenIdClaim, Guid.NewGuid().ToString()),
+            new Claim(RoleClaim, roleCode),
+            .. permissionCodes
+                .Where(code => !string.IsNullOrWhiteSpace(code))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Order(StringComparer.OrdinalIgnoreCase)
+                .Select(code => new Claim(PermissionClaim, code))
+        ];
+
         var descriptor = new SecurityTokenDescriptor
         {
             Issuer = Issuer,
@@ -32,12 +51,7 @@ internal sealed class JweAccessTokenService(
             IssuedAt = issuedAtUtc.UtcDateTime,
             NotBefore = issuedAtUtc.UtcDateTime,
             Expires = expiresAtUtc.UtcDateTime,
-            Subject = new ClaimsIdentity(
-            [
-                new Claim(JwtRegisteredClaimNames.Sub, memberId.ToString()),
-                new Claim(SessionIdClaim, sessionId.ToString()),
-                new Claim(TokenIdClaim, Guid.NewGuid().ToString())
-            ]),
+            Subject = new ClaimsIdentity(claims),
             EncryptingCredentials = new EncryptingCredentials(
                 EncryptionKey,
                 SecurityAlgorithms.Aes256KW,
@@ -68,6 +82,11 @@ internal sealed class JweAccessTokenService(
         string? sessionIdValue = result.ClaimsIdentity.FindFirst(SessionIdClaim)?.Value;
         string? tokenId = result.ClaimsIdentity.FindFirst(TokenIdClaim)?.Value;
         string? expiresAtValue = result.ClaimsIdentity.FindFirst(JwtRegisteredClaimNames.Exp)?.Value;
+        string? roleCode = result.ClaimsIdentity.FindFirst(RoleClaim)?.Value;
+        IReadOnlySet<string> permissionCodes = result.ClaimsIdentity
+            .FindAll(PermissionClaim)
+            .Select(claim => claim.Value)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (!Guid.TryParse(memberIdValue, out Guid memberId) ||
             !Guid.TryParse(sessionIdValue, out Guid sessionId) ||
@@ -81,7 +100,9 @@ internal sealed class JweAccessTokenService(
             memberId,
             sessionId,
             tokenId,
-            DateTimeOffset.FromUnixTimeSeconds(expiresAtUnixSeconds));
+            DateTimeOffset.FromUnixTimeSeconds(expiresAtUnixSeconds),
+            roleCode,
+            permissionCodes);
     }
 
     private TokenValidationParameters ValidationParameters => new()
