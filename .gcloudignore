@@ -1,0 +1,3 @@
+# Keep local configuration and credentials out of Cloud Build uploads too.
+.gcloudignore
+#!include:.dockerignore
