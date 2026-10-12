@@ -17,7 +17,18 @@ public interface IPayOsService
     Task<PayOsPayoutStatusResponse> GetPayoutAsync(
         string payoutId,
         CancellationToken cancellationToken = default);
+
+    Task<PayOsAccountLookupResult> LookupAccountAsync(
+        string bankBin,
+        string accountNumber,
+        CancellationToken cancellationToken = default);
 }
+
+public sealed record PayOsAccountLookupResult(
+    bool IsSuccess,
+    string? AccountName,
+    string? ErrorCode,
+    string? ErrorMessage);
 
 public sealed record PayOsCreatePaymentRequest(
     long OrderCode,

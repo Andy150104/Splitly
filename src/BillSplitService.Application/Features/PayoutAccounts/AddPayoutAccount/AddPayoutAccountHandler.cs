@@ -1,5 +1,6 @@
 using BillSplitService.Application.Abstractions.Persistence;
 using BillSplitService.Application.Models;
+using BillSplitService.Application.Features.VietQr.LookupAccount;
 using BillSplitService.Domain.Entities;
 
 namespace BillSplitService.Application.Features.PayoutAccounts.AddPayoutAccount;
@@ -7,6 +8,7 @@ namespace BillSplitService.Application.Features.PayoutAccounts.AddPayoutAccount;
 public sealed class AddPayoutAccountHandler(
     IMemberRepository memberRepository,
     IPayoutAccountRepository payoutAccountRepository,
+    LookupVietQrAccountHandler lookupAccountHandler,
     IUnitOfWork unitOfWork)
 {
     public async Task<Result<Response>> HandleAsync(
@@ -21,6 +23,18 @@ public sealed class AddPayoutAccountHandler(
                 ResultErrorType.NotFound,
                 "MemberNotFound",
                 "The member was not found or is inactive.");
+        }
+
+        Result<LookupVietQrAccountHandler.Response> lookupResult = await lookupAccountHandler.HandleAsync(
+            request.BankBin,
+            request.AccountNumber,
+            cancellationToken);
+        if (!lookupResult.IsSuccess || lookupResult.Value is null)
+        {
+            return Result<Response>.Failure(
+                lookupResult.ErrorType ?? ResultErrorType.Validation,
+                lookupResult.ErrorCode ?? "AccountLookupFailed",
+                lookupResult.ErrorMessage ?? "The bank account could not be verified.");
         }
 
         try
@@ -41,11 +55,11 @@ public sealed class AddPayoutAccountHandler(
 
             var newAccount = new BeneficiaryPayoutAccount(
                 memberId,
-                request.BankBin,
-                request.BankCode,
-                request.BankName,
-                request.AccountNumber,
-                request.AccountHolderName,
+                lookupResult.Value.BankBin,
+                lookupResult.Value.BankCode,
+                lookupResult.Value.BankName,
+                lookupResult.Value.AccountNumber,
+                lookupResult.Value.AccountName,
                 setAsDefault);
 
             await payoutAccountRepository.AddAsync(newAccount, cancellationToken);
@@ -77,10 +91,7 @@ public sealed class AddPayoutAccountHandler(
 
     public sealed record Request(
         string BankBin,
-        string BankCode,
-        string BankName,
         string AccountNumber,
-        string AccountHolderName,
         bool IsDefault);
 
     public sealed record Response(

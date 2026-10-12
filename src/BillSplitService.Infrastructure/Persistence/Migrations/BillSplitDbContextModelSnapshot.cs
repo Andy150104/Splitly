@@ -314,6 +314,35 @@ namespace BillSplitService.Infrastructure.Persistence.Migrations
                     b.ToTable("BillSplits", (string)null);
                 });
 
+            modelBuilder.Entity("BillSplitService.Domain.Entities.Config", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Key")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("character varying(150)");
+
+                    b.Property<DateTimeOffset?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Value")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Key")
+                        .IsUnique();
+
+                    b.ToTable("Configs", (string)null);
+                });
+
             modelBuilder.Entity("BillSplitService.Domain.Entities.EmailJob", b =>
                 {
                     b.Property<Guid>("Id")

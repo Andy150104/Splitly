@@ -13,4 +13,9 @@ public interface IVietQrService
 
     Task<IReadOnlyCollection<VietQrBankInfo>> GetSupportedBanksAsync(
         CancellationToken cancellationToken = default);
+
+    Task<VietQrAccountLookupResult> LookupAccountAsync(
+        string bankBin,
+        string accountNumber,
+        CancellationToken cancellationToken = default);
 }

@@ -36,6 +36,9 @@ public static class DependencyInjection
                 warnings.Ignore(RelationalEventId.PendingModelChangesWarning));
         });
 
+        services.AddMemoryCache();
+        services.AddScoped<IConfigStore, DatabaseConfigStore>();
+
         services.AddScoped(typeof(IReadRepository<>), typeof(Repository<>));
         services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
         services.AddScoped<IUnitOfWork, UnitOfWork>();

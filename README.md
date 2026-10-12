@@ -20,8 +20,8 @@ Dependencies point inward: `Api -> Infrastructure -> Application -> Domain`.
 
 ## Database
 
-The default connection uses PostgreSQL and can be changed in
-`src/BillSplitService.Api/appsettings.json`, user secrets or environment variables.
+The connection uses PostgreSQL and is supplied through the root `.env` file,
+user secrets or environment variables. Credentials are not stored in `appsettings.json`.
 
 ```powershell
 dotnet user-secrets set "ConnectionStrings:DefaultConnection" `
@@ -105,6 +105,20 @@ Administrator access is limited to `/api/admin/*`. Bill owner, bill member and g
 remain resource-scoped and are checked inside their use cases. Role and account status are reloaded for
 every authenticated request, so blocking or changing a user takes effect on their existing session.
 
+## VietQR account lookup
+
+Bank-account name lookup uses server-side VietQR credentials. Add these values to the root `.env`
+file or the deployment environment; never expose them through `NEXT_PUBLIC_*` variables:
+
+```dotenv
+VietQr__ClientId=<vietqr-client-id>
+VietQr__ApiKey=<vietqr-api-key>
+```
+
+`POST /api/vietqr/account-lookup` returns the provider-verified account name. Creating a payout
+account performs the same lookup again and stores the provider response instead of trusting a name
+supplied by the frontend.
+
 ## MVP endpoints
 
 ```text
@@ -147,17 +161,25 @@ Authorization: Bearer <access-token>
 
 ## Run
 
+Docker and Google Cloud Run deployment: [setup and required configuration](docs/CLOUD_RUN.md).
+
+For a fresh local checkout, copy `.env.example` to `.env` at the repository root
+and fill in your credentials. Existing local `.env` values should be retained.
+`DotEnvLoader` loads this file before application configuration; environment
+variables already set by the host take precedence. `.env` is ignored by Git and
+excluded from Docker/Cloud Build uploads. `appsettings*.json` contains non-secret
+defaults only. Keep the access-token encryption key stable to preserve sessions.
+
 ```powershell
 dotnet build BillSplitService.slnx
 dotnet test BillSplitService.slnx
 dotnet run --project src/BillSplitService.Api
 ```
 
-## PayOS collection and automatic payout
+## PayOS collection and admin-approved payout
 
 The current payment flow uses PayOS `PaymentOrder` collection and a verified PayOS webhook to update
-`PaymentOrder`, `BillSplit`, `Payment`, and `Bill` state. A payout outbox worker then submits and polls
-the payout to the bill owner's beneficiary account. See
+`PaymentOrder`, `BillSplit`, `Payment`, and `Bill` state. The beneficiary requests a payout, then an administrator manually funds/syncs the PayOS payout account and approves the request. Only after approval does the outbox worker submit and poll the transfer. See
 `docs/Splitly_Collection_Auto_Payout_Implementation_Guide.md` and `docs/AUTO_PAYMENT_STATUS_FIX.md`.
 
 Keep PayOS credentials outside source control. Configure `PayOS:ClientId`, `PayOS:ApiKey`,
@@ -166,3 +188,12 @@ user secrets. Register a publicly reachable HTTPS webhook URL ending in
 `/api/integrations/payos/webhook`.
 
 Refunds, OCR and automatic overdue scheduling remain outside this MVP.
+
+
+Current payout workflow and endpoint contracts: [Admin-approved payouts](docs/PAYOUT_REQUEST_APPROVAL.md).
+Lookup never returns mock account names; missing credentials or provider errors fail verification.
+
+
+Bank account lookup now defaults to BankLookup. See [BankLookup setup](docs/BANKLOOKUP_SETUP.md) for production credentials and credit requirements.
+
+Lookup credentials, provider and User-Agent are now stored in the database Configs table; .env lookup settings have been removed. See [database lookup configuration](docs/BANKLOOKUP_SETUP.md).

@@ -6,7 +6,8 @@ public enum ResultErrorType
     NotFound = 2,
     Forbidden = 3,
     Conflict = 4,
-    TooManyRequests = 5
+    TooManyRequests = 5,
+    ServiceUnavailable = 6
 }
 
 public sealed record Result<T>

@@ -46,7 +46,7 @@ internal sealed class PayoutOutboxWorker(
 
         foreach (OutboxMessage message in messages)
         {
-            if (message.Type != "InitiatePayout")
+            if (message.Type != "ApprovedPayout")
             {
                 message.MarkProcessed(clock.UtcNow);
                 await unitOfWork.SaveChangesAsync(cancellationToken);
@@ -86,14 +86,6 @@ internal sealed class PayoutOutboxWorker(
         JsonElement root = doc.RootElement;
 
         Guid paymentOrderId = root.GetProperty("PaymentOrderId").GetGuid();
-        Guid beneficiaryMemberId = root.GetProperty("BeneficiaryMemberId").GetGuid();
-        decimal amount = root.GetProperty("Amount").GetDecimal();
-        string bankBin = root.GetProperty("BankBin").GetString() ?? string.Empty;
-        string bankCode = root.GetProperty("BankCode").GetString() ?? string.Empty;
-        string accountNumber = root.GetProperty("AccountNumber").GetString() ?? string.Empty;
-        string accountHolderName = root.GetProperty("AccountHolderName").GetString() ?? string.Empty;
-
-        string initialIdempotencyKey = paymentOrderId.ToString("D");
         DateTimeOffset now = clock.UtcNow;
 
         Payout? payout = await payoutRepository.GetByPaymentOrderIdAsync(
@@ -101,22 +93,12 @@ internal sealed class PayoutOutboxWorker(
             forUpdate: true,
             cancellationToken);
 
-        if (payout is null)
+        if (payout is null || payout.Status == PayoutStatus.AwaitingApproval)
         {
-            payout = new Payout(
-                paymentOrderId,
-                beneficiaryMemberId,
-                "PayOS",
-                initialIdempotencyKey,
-                amount,
-                providerFee: 0,
-                platformFee: 0,
-                bankBin,
-                bankCode,
-                accountNumber,
-                accountHolderName);
-
-            await payoutRepository.AddAsync(payout, cancellationToken);
+            // Old collection messages are not approval and must not create transfers.
+            message.MarkProcessed(now);
+            await unitOfWork.SaveChangesAsync(cancellationToken);
+            return;
         }
 
         if (payout.Status == PayoutStatus.Settled)

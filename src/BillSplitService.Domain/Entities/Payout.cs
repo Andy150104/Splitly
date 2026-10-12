@@ -39,7 +39,7 @@ public sealed class Payout : AuditableEntity, IAggregateRoot
         BankCode = bankCode.Trim();
         AccountNumber = accountNumber.Trim();
         AccountHolderName = accountHolderName.Trim();
-        Status = PayoutStatus.Pending;
+        Status = PayoutStatus.AwaitingApproval;
     }
 
     public Guid PaymentOrderId { get; private set; }
@@ -69,8 +69,21 @@ public sealed class Payout : AuditableEntity, IAggregateRoot
     public string? FailureMessage { get; private set; }
     public string? ManualResolutionNote { get; private set; }
 
+    public void Approve()
+    {
+        if (Status != PayoutStatus.AwaitingApproval)
+        {
+            throw new InvalidOperationException($"A payout in status {Status} cannot be approved.");
+        }
+        Status = PayoutStatus.Pending;
+    }
+
     public void MarkProcessing(string? providerPayoutId, DateTimeOffset submittedAtUtc)
     {
+        if (Status != PayoutStatus.Pending)
+        {
+            throw new InvalidOperationException("Only an approved payout can be submitted.");
+        }
         Status = PayoutStatus.Processing;
         ProviderPayoutId = providerPayoutId?.Trim();
         SubmittedAtUtc = submittedAtUtc;

@@ -52,9 +52,47 @@ public sealed class SupportRequest : AuditableEntity, IAggregateRoot
         Guid resolvedByMemberId,
         DateTimeOffset resolvedAtUtc)
     {
+        if (status == Status)
+        {
+            return;
+        }
+
+        if (!CanTransitionTo(status))
+        {
+            throw new InvalidOperationException(
+                $"Support request cannot transition from '{Status}' to '{status}'.");
+        }
+
+        if (status is SupportRequestStatus.Resolved or SupportRequestStatus.Dismissed &&
+            string.IsNullOrWhiteSpace(resolutionNote))
+        {
+            throw new ArgumentException(
+                "A resolution note is required when resolving or dismissing a support request.",
+                nameof(resolutionNote));
+        }
+
         Status = status;
         ResolutionNote = string.IsNullOrWhiteSpace(resolutionNote) ? null : resolutionNote.Trim();
-        ResolvedByMemberId = resolvedByMemberId;
-        ResolvedAtUtc = resolvedAtUtc;
+        if (status is SupportRequestStatus.Resolved or SupportRequestStatus.Dismissed)
+        {
+            ResolvedByMemberId = resolvedByMemberId;
+            ResolvedAtUtc = resolvedAtUtc;
+        }
+        else
+        {
+            ResolvedByMemberId = null;
+            ResolvedAtUtc = null;
+        }
     }
+
+    public bool CanTransitionTo(SupportRequestStatus targetStatus) =>
+        targetStatus == Status ||
+        (Status, targetStatus) switch
+        {
+            (SupportRequestStatus.Pending, SupportRequestStatus.InReview) => true,
+            (SupportRequestStatus.Pending, SupportRequestStatus.Dismissed) => true,
+            (SupportRequestStatus.InReview, SupportRequestStatus.Resolved) => true,
+            (SupportRequestStatus.InReview, SupportRequestStatus.Dismissed) => true,
+            _ => false
+        };
 }

@@ -18,7 +18,7 @@ public sealed class RetryPayoutHandler(
         Request? request,
         CancellationToken cancellationToken = default)
     {
-        Payout? payout = await payoutRepository.GetByIdAsync(payoutId, cancellationToken);
+        Payout? payout = await payoutRepository.GetByIdForUpdateAsync(payoutId, cancellationToken);
         if (payout is null)
         {
             return Result<bool>.Failure(ResultErrorType.NotFound, "PayoutNotFound", "Payout was not found.");
@@ -60,7 +60,7 @@ public sealed class RetryPayoutHandler(
         });
 
         await outboxMessageRepository.AddAsync(
-            new OutboxMessage("InitiatePayout", outboxPayload, now),
+            new OutboxMessage("ApprovedPayout", outboxPayload, now),
             cancellationToken);
 
         await unitOfWork.SaveChangesAsync(cancellationToken);

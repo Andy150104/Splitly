@@ -7,5 +7,6 @@ public enum PayoutStatus
     Settled = 3,
     RetryPending = 4,
     Failed = 5,
-    RequiresReview = 6
+    RequiresReview = 6,
+    AwaitingApproval = 7
 }

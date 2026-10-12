@@ -1,3 +1,4 @@
+using BillSplitService.Application.Features.Admin.ApprovePayout;
 using BillSplitService.Api.Authentication;
 using BillSplitService.Api.Authorization;
 using BillSplitService.Api.Responses;
@@ -14,7 +15,8 @@ namespace BillSplitService.Api.Controllers;
 public sealed class AdminPayoutsController(
     ListReviewRequiredPayoutsHandler listHandler,
     RetryPayoutHandler retryHandler,
-    ManualResolvePayoutHandler manualResolveHandler) : AbstractApiAsyncController
+    ManualResolvePayoutHandler manualResolveHandler,
+    ApprovePayoutHandler approveHandler) : AbstractApiAsyncController
 {
     [HttpGet("review-required")]
     [Authorize(Policy = AuthorizationConstants.PayoutsReadPolicy)]
@@ -23,6 +25,11 @@ public sealed class AdminPayoutsController(
         HandleResultAsync(
             listHandler.HandleAsync,
             cancellationToken);
+
+    [HttpPost("{id:guid}/approve")]
+    [Authorize(Policy = AuthorizationConstants.PayoutsResolvePolicy)]
+    public Task<ActionResult<ApiResponse<bool>>> ApproveAsync(Guid id, CancellationToken cancellationToken) =>
+        HandleResultAsync(token => approveHandler.HandleAsync(User.GetRequiredMemberId(), id, token), cancellationToken);
 
     [HttpPost("{id:guid}/retry")]
     [Authorize(Policy = AuthorizationConstants.PayoutsRetryPolicy)]

@@ -260,7 +260,8 @@ internal sealed class PayOsService : IPayOsService
             amount = checked((long)request.Amount),
             description,
             toBin = bankBin,
-            toAccountNumber = accountNumber
+            toAccountNumber = accountNumber,
+            validateDestination = true
         };
 
         string signature = CreatePayoutSignature(payload, _payoutChecksumKey);
@@ -396,6 +397,20 @@ internal sealed class PayOsService : IPayOsService
             _logger.LogError(exception, "Exception while reading PayOS payout status");
             return new PayOsPayoutStatusResponse(payoutId, "FAILED", "TransportError", exception.Message);
         }
+    }
+
+    public Task<PayOsAccountLookupResult> LookupAccountAsync(
+        string bankBin,
+        string accountNumber,
+        CancellationToken cancellationToken = default)
+    {
+        // PayOS Payout API (POST /v1/payouts) performs an actual money transfer.
+        // It should NOT be called to lookup account names to prevent accidental money transfer out of merchant balance.
+        return Task.FromResult(new PayOsAccountLookupResult(
+            false,
+            null,
+            "LookupUnsupported",
+            "PayOS does not provide a standalone bank account lookup endpoint without executing a payout transfer."));
     }
 
     private static string ResolvePayoutStatus(JsonElement data)

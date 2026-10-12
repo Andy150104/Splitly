@@ -1,3 +1,5 @@
+using BillSplitService.Application.Features.Payouts.RequestPayout;
+using BillSplitService.Application.Features.Admin.ApprovePayout;
 using BillSplitService.Application.Abstractions.Services;
 using BillSplitService.Application.Services;
 using BillSplitService.Application.Features.Authentication.Logout;
@@ -30,6 +32,7 @@ using BillSplitService.Application.Features.PaymentAccounts.SetDefaultPaymentAcc
 using BillSplitService.Application.Features.Administration.ListUsers;
 using BillSplitService.Application.Features.Administration.ChangeUserAccess;
 using BillSplitService.Application.Features.VietQr.ListBanks;
+using BillSplitService.Application.Features.VietQr.LookupAccount;
 using BillSplitService.Application.Features.PayoutAccounts.AddPayoutAccount;
 using BillSplitService.Application.Features.PayoutAccounts.ListPayoutAccounts;
 using BillSplitService.Application.Features.PayoutAccounts.SetDefaultPayoutAccount;
@@ -98,6 +101,7 @@ public static class DependencyInjection
         services.AddScoped<GetSupportRequestsHandler>();
         services.AddScoped<UpdateSupportRequestStatusHandler>();
         services.AddScoped<ListVietQrBanksHandler>();
+        services.AddScoped<LookupVietQrAccountHandler>();
         services.AddScoped<AddPayoutAccountHandler>();
         services.AddScoped<ListPayoutAccountsHandler>();
         services.AddScoped<SetDefaultPayoutAccountHandler>();
@@ -105,6 +109,8 @@ public static class DependencyInjection
         services.AddScoped<GetPaymentOrderHandler>();
         services.AddScoped<ProcessPayOsPaymentWebhookHandler>();
         services.AddScoped<ListReviewRequiredPayoutsHandler>();
+        services.AddScoped<RequestPayoutHandler>();
+        services.AddScoped<ApprovePayoutHandler>();
         services.AddScoped<RetryPayoutHandler>();
         services.AddScoped<ManualResolvePayoutHandler>();
         return services;

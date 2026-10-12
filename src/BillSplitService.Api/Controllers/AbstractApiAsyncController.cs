@@ -45,6 +45,7 @@ public abstract class AbstractApiAsyncController : ControllerBase
             ResultErrorType.Forbidden => StatusCodes.Status403Forbidden,
             ResultErrorType.Conflict => StatusCodes.Status409Conflict,
             ResultErrorType.TooManyRequests => StatusCodes.Status429TooManyRequests,
+            ResultErrorType.ServiceUnavailable => StatusCodes.Status503ServiceUnavailable,
             _ => StatusCodes.Status400BadRequest
         };
         return StatusCode(statusCode, failure);

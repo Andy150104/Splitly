@@ -10,6 +10,7 @@ public sealed class BillSplitDbContext(
     IRequestContext requestContext)
     : DbContext(options)
 {
+    public DbSet<Config> Configs => Set<Config>();
     public DbSet<Member> Members => Set<Member>();
     public DbSet<AccessRole> AccessRoles => Set<AccessRole>();
     public DbSet<Permission> Permissions => Set<Permission>();

@@ -84,6 +84,20 @@ Tài liệu tổng hợp danh sách các **User Stories (Hồ Sơ Yêu Cầu Ng�
 * `Resolved`: Đã xử lý xong (đã gạch nợ / hoàn tiền).
 * `Dismissed`: Yêu cầu không hợp lệ.
 
+#### Quy tắc chuyển trạng thái
+
+| Trạng thái hiện tại | Trạng thái được phép chuyển đến |
+|---|---|
+| `Pending` | `InReview`, `Dismissed` |
+| `InReview` | `Resolved`, `Dismissed` |
+| `Resolved` | Không được chuyển tiếp |
+| `Dismissed` | Không được chuyển tiếp |
+
+- Không cho phép chuyển ngược về `Pending`.
+- `Resolved` và `Dismissed` là trạng thái kết thúc.
+- Khi chuyển sang `Resolved` hoặc `Dismissed`, Admin bắt buộc nhập `resolutionNote`.
+- Gửi lại đúng trạng thái hiện tại được xử lý idempotent và không thay đổi dữ liệu.
+
 #### 🛠️ Điều Kiện Nghiệm Thu (Acceptance Criteria):
 1. **API Public / User gửi Request**: `POST /api/support-requests`
    - Body: `{ "contactEmail": "user@example.com", "type": "PaymentIssue", "billId": "...", "description": "Đã chuyển tiền qua VietQR PayOS thành công nhưng hóa đơn chưa cập nhật." }`

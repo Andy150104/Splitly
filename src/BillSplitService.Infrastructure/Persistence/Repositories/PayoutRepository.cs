@@ -41,7 +41,7 @@ internal sealed class PayoutRepository(BillSplitDbContext dbContext)
     {
         return await DbContext.Payouts
             .AsNoTracking()
-            .Where(payout => payout.Status == PayoutStatus.RequiresReview || payout.Status == PayoutStatus.Failed)
+            .Where(payout => payout.Status == PayoutStatus.AwaitingApproval || payout.Status == PayoutStatus.RequiresReview || payout.Status == PayoutStatus.Failed)
             .OrderByDescending(payout => payout.CreatedAtUtc)
             .ToArrayAsync(cancellationToken);
     }

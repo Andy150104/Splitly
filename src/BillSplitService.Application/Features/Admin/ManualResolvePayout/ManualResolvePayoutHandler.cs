@@ -20,7 +20,7 @@ public sealed class ManualResolvePayoutHandler(
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ResolutionNote);
 
-        Payout? payout = await payoutRepository.GetByIdAsync(payoutId, cancellationToken);
+        Payout? payout = await payoutRepository.GetByIdForUpdateAsync(payoutId, cancellationToken);
         if (payout is null)
         {
             return Result<bool>.Failure(ResultErrorType.NotFound, "PayoutNotFound", "Payout was not found.");

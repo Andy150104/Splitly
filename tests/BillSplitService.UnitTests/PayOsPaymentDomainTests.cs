@@ -70,6 +70,10 @@ public class PayOsPaymentDomainTests
             "0123456789",
             "NGUYEN VAN A");
 
+        Assert.Equal(PayoutStatus.AwaitingApproval, payout.Status);
+        Assert.Throws<InvalidOperationException>(() => payout.MarkProcessing("unapproved", DateTimeOffset.UtcNow));
+        payout.Approve();
+        Assert.Throws<InvalidOperationException>(() => payout.Approve());
         Assert.Equal(PayoutStatus.Pending, payout.Status);
         Assert.Equal(key, payout.IdempotencyKey);
         Assert.True(Guid.TryParseExact(payout.IdempotencyKey, "D", out _));
@@ -84,6 +88,7 @@ public class PayOsPaymentDomainTests
         Assert.Equal(PayoutStatus.Settled, payout.Status);
         Assert.Equal(now, payout.SettledAtUtc);
     }
+
     [Fact]
     public void PaymentOrder_MarkCollected_AfterCancel_Throws()
     {
@@ -108,5 +113,4 @@ public class PayOsPaymentDomainTests
         Assert.Throws<InvalidOperationException>(() => order.MarkCollected(DateTimeOffset.UtcNow));
         Assert.Equal(PaymentOrderStatus.Cancelled, order.Status);
     }
-
 }

@@ -23,10 +23,40 @@ public sealed class UpdateSupportRequestStatusHandler(
             return Result<bool>.Failure(ResultErrorType.Validation, "InvalidStatus", $"Status '{newStatusName}' is invalid.");
         }
 
-        SupportRequest? request = await supportRequestRepository.GetByIdAsync(requestId, cancellationToken);
+        if (targetStatus == SupportRequestStatus.Pending)
+        {
+            return Result<bool>.Failure(
+                ResultErrorType.Validation,
+                "InvalidStatus",
+                "Pending is the initial status and cannot be selected as an update target.");
+        }
+
+        SupportRequest? request = await supportRequestRepository.GetByIdForUpdateAsync(requestId, cancellationToken);
         if (request is null)
         {
             return Result<bool>.Failure(ResultErrorType.NotFound, "RequestNotFound", "Support request was not found.");
+        }
+
+        if (request.Status == targetStatus)
+        {
+            return Result<bool>.Success(true);
+        }
+
+        if (!request.CanTransitionTo(targetStatus))
+        {
+            return Result<bool>.Failure(
+                ResultErrorType.Conflict,
+                "InvalidStatusTransition",
+                $"Support request cannot transition from '{request.Status}' to '{targetStatus}'.");
+        }
+
+        if (targetStatus is SupportRequestStatus.Resolved or SupportRequestStatus.Dismissed &&
+            string.IsNullOrWhiteSpace(resolutionNote))
+        {
+            return Result<bool>.Failure(
+                ResultErrorType.Validation,
+                "ResolutionNoteRequired",
+                "Resolution note is required when resolving or dismissing a support request.");
         }
 
         DateTimeOffset now = clock.UtcNow;

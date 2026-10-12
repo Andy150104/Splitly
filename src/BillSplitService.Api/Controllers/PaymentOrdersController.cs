@@ -1,3 +1,4 @@
+using BillSplitService.Application.Features.Payouts.RequestPayout;
 using BillSplitService.Api.Authentication;
 using BillSplitService.Api.Authorization;
 using BillSplitService.Api.Responses;
@@ -11,7 +12,8 @@ namespace BillSplitService.Api.Controllers;
 [Authorize(Policy = AuthorizationConstants.AuthenticatedUserPolicy)]
 public sealed class PaymentOrdersController(
     CreatePaymentOrderHandler createHandler,
-    GetPaymentOrderHandler getHandler) : AbstractApiAsyncController
+    GetPaymentOrderHandler getHandler,
+    RequestPayoutHandler requestPayoutHandler) : AbstractApiAsyncController
 {
     [HttpPost("api/bill-splits/{billSplitId:guid}/payment-order")]
     [Authorize(Policy = AuthorizationConstants.PaymentsCreatePolicy)]
@@ -21,6 +23,11 @@ public sealed class PaymentOrdersController(
         HandleResultAsync(
             token => createHandler.HandleAsync(User.GetRequiredMemberId(), billSplitId, token),
             cancellationToken);
+
+    [HttpPost("api/payment-orders/{id:guid}/payout-request")]
+    public Task<ActionResult<ApiResponse<RequestPayoutHandler.Response>>> RequestPayoutAsync(
+        Guid id, CancellationToken cancellationToken) =>
+        HandleResultAsync(token => requestPayoutHandler.HandleAsync(User.GetRequiredMemberId(), id, token), cancellationToken);
 
     [HttpGet("api/payment-orders/{id:guid}")]
     [Authorize(Policy = AuthorizationConstants.PaymentsReadPolicy)]
